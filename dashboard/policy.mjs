@@ -1,4 +1,5 @@
 import { categories, paint, buildPolicy } from './policy-model.mjs';
+import { requestJson as api } from './api.mjs';
 
 const $ = id => document.getElementById(id);
 const childView = new URLSearchParams(location.search).get('view') === 'child';
@@ -6,22 +7,6 @@ const days = ['Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 
 let schedule = Array.from({ length: 7 }, () => Array(48).fill(1));
 let generation = 0, drawing = null;
 const say = message => { $('status').textContent = message; console.info(`[L2][web] ${message}`); };
-
-async function api(path, method = 'GET', body) {
-  const headers = { Accept: 'application/json' };
-  if (method !== 'GET') {
-    // CSRF token binds cookie-authenticated writes to the legitimate session page.
-    const token = document.querySelector('meta[name="csrf-token"]')?.content ||
-      document.cookie.split('; ').find(v => v.startsWith('csrf_token='))?.slice(11);
-    if (!token) throw new Error('Thiếu CSRF token. Hãy đăng nhập lại.');
-    headers['X-CSRF-Token'] = decodeURIComponent(token);
-    headers['Content-Type'] = 'application/json';
-  }
-  const response = await fetch(path, { method, headers, credentials: 'same-origin', cache: 'no-store',
-    ...(body ? { body: JSON.stringify(body) } : {}) });
-  if (!response.ok) throw new Error(`Máy chủ trả mã ${response.status}`);
-  return response.status === 204 ? null : response.json();
-}
 
 function renderSchedule() {
   $('schedule').replaceChildren();

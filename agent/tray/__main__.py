@@ -9,13 +9,14 @@ import threading
 from typing import Protocol
 
 from agent.tray.l3 import (
+    PRIVACY,
     Countdown,
     LocalClient,
-    PRIVACY,
     block_explanation,
     idle_seconds,
     lock_workstation,
 )
+from agent.tray.l5 import install_request_ui
 
 LOGGER = logging.getLogger(__name__)
 WELCOME = "Ứng dụng đồng hành OGK đang chạy để hỗ trợ em quản lý thời gian"
@@ -50,13 +51,16 @@ def show_session(icon: TrayIcon) -> None:
     tk.Label(root, text=WELCOME, wraplength=360, padx=20, pady=12).pack()
     text = tk.StringVar(value="Đang kết nối dịch vụ OGK…")
     tk.Label(root, textvariable=text, wraplength=360, padx=20, pady=12).pack()
-    tk.Button(root, text="Ứng dụng này ghi nhận gì về em", command=lambda: messagebox.showinfo(
-        "OGK ghi nhận gì?", PRIVACY, parent=root
-    )).pack(pady=12)
+    tk.Button(
+        root,
+        text="Ứng dụng này ghi nhận gì về em",
+        command=lambda: messagebox.showinfo("OGK ghi nhận gì?", PRIVACY, parent=root),
+    ).pack(pady=12)
     countdown = Countdown()
     results: queue.Queue = queue.Queue(maxsize=1)
     stopped = threading.Event()
     last_block = None
+    install_request_ui(root, lambda: last_block)
 
     def poll() -> None:
         try:
@@ -67,7 +71,8 @@ def show_session(icon: TrayIcon) -> None:
                     # Idle is measured locally only: CONTRACT has no upload field yet.
                     idle_seconds()
                     results.put(status)
-                except Exception:
+                # L3 polling boundary: avoid logging tokens or child data.
+                except Exception:  # noqa: BLE001
                     results.put(None)
                 stopped.wait(1)
         except ValueError:
@@ -97,7 +102,9 @@ def show_session(icon: TrayIcon) -> None:
                     raise ValueError("Thiếu lý do/người đặt luật khóa máy")
             except ValueError:
                 countdown.deadline = None
-                text.set("Chưa có đủ lý do và người đặt luật. Hãy nhờ bố mẹ kiểm tra OGK.")
+                text.set(
+                    "Chưa có đủ lý do và người đặt luật. Hãy nhờ bố mẹ kiểm tra OGK."
+                )
                 root.after(100, tick)
                 return
             label, notices, should_lock = countdown.update(status)
@@ -111,14 +118,16 @@ def show_session(icon: TrayIcon) -> None:
             if block and block != last_block:
                 popup = tk.Toplevel(root)
                 popup.title("OGK · Vì sao bị chặn?")
-                tk.Label(popup, text=explanation, wraplength=340, padx=20, pady=20).pack()
+                tk.Label(
+                    popup, text=explanation, wraplength=340, padx=20, pady=20
+                ).pack()
                 LOGGER.info("[L3][agent] Block explanation displayed")
             last_block = block
             if should_lock:
                 lock_workstation()
                 countdown.locked = True
                 LOGGER.info("[L3][agent] User session lock requested")
-        except Exception:
+        except Exception:  # noqa: BLE001 - L3 UI boundary keeps the child informed
             text.set("Chưa đọc được trạng thái OGK. Hãy nhờ bố mẹ kiểm tra kết nối.")
             LOGGER.warning("[L3][agent] Status/lock unavailable")
         root.after(100, tick)
@@ -138,10 +147,11 @@ def on_ready(icon: TrayIcon) -> None:
         icon.stop()
         return
     LOGGER.info("[L0][agent] Tray icon visible")
+
     def session() -> None:
         try:
             show_session(icon)
-        except Exception:
+        except Exception:  # noqa: BLE001 - stop tray if any session UI component fails
             LOGGER.error("[L3][agent] Session UI failed; stopping tray")
         finally:
             icon.stop()
@@ -163,6 +173,7 @@ def run() -> None:
 
     icon = pystray.Icon("OGK", icon_image, "OGK · Công cụ đồng hành")
     try:
+
         def setup(visible_icon: TrayIcon) -> None:
             visible_icon.visible = True
             on_ready(visible_icon)

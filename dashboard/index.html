@@ -8,11 +8,23 @@
     <script src="ping.js" defer></script>
     <script src="app.js" defer></script>
   </head>
-  <body>
-    <main class="layout">
+  <body class="family-page">
+    <a class="skip-link" href="#main-content">Đến nội dung chính</a>
+    <aside class="site-nav" aria-label="Điều hướng chính">
+      <a class="brand" href="index.html" aria-label="OGK · Gia đình">
+        <svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="12" cy="12" r="4"/><circle cx="25" cy="16" r="3"/><path d="M5 28v-3a7 7 0 0 1 14 0v3m1-5a6 6 0 0 1 11 3v2"/></svg>
+        <span>OGK<small>Đồng hành cùng con</small></span>
+      </a>
+      <nav>
+        <a href="index.html" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10H3Z M9 20v-7h6v7"/></svg>Gia đình</a>
+        <a href="policy.html"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="16" rx="2"/><path d="M8 3v4m8-4v4M4 11h16m-11 4h2m3 0h2m-7 3h2"/></svg>Luật dùng máy</a>
+        <a href="reports.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3v17h17M9 16v-5m5 5V7m5 9V4"/></svg>Báo cáo</a>
+      </nav>
+      <p class="nav-note">Cùng con hiểu thời gian,<br>cùng nhau đặt giới hạn.</p>
+    </aside>
+    <main id="main-content" class="layout" tabindex="-1">
       <header class="header">
         <div>
-          <p class="eyebrow">OGK · Công cụ đồng hành</p>
           <h1>Gia đình mình cùng quản lý thời gian</h1>
           <p>Việc ghép máy luôn minh bạch với trẻ. Biểu tượng OGK sẽ hiện trên máy của em.</p>
         </div>
@@ -22,7 +34,9 @@
       <p id="app-status" class="status" role="status" aria-live="polite"></p>
 
       <section id="auth-section" class="panel" aria-labelledby="auth-title">
-        <h2 id="auth-title">Dành cho phụ huynh</h2>
+        <div class="section-heading">
+          <div><h2 id="auth-title">Dành cho phụ huynh</h2><p>Đăng nhập để xem thiết bị và đồng hành cùng con.</p></div>
+        </div>
         <div class="auth-grid">
           <form id="login-form">
             <h3>Đăng nhập</h3>
@@ -31,6 +45,7 @@
             <label for="login-password">Mật khẩu</label>
             <input id="login-password" name="password" type="password" autocomplete="current-password" required>
             <button type="submit">Đăng nhập</button>
+            <p class="field-help">Tài khoản của gia đình giúp bạn quản lý các hồ sơ trẻ đã tạo.</p>
           </form>
           <form id="register-form">
             <h3>Tạo tài khoản</h3>
@@ -44,8 +59,15 @@
       </section>
 
       <section id="family-section" hidden>
-        <p><a href="policy.html">Cấu hình luật và xem nhật ký thay đổi →</a></p>
-        <div class="panel">
+        <div class="family-grid">
+        <div class="panel devices-panel">
+          <div class="section-heading">
+            <div><h2>Thiết bị đã ghép</h2><p>Trạng thái được cập nhật mỗi phút theo nhịp tim của thiết bị.</p></div>
+            <button id="refresh-devices" class="secondary" type="button">Làm mới</button>
+          </div>
+          <ul id="device-list" class="device-list"></ul>
+        </div>
+        <div class="panel profiles-panel">
           <h2>Hồ sơ trẻ</h2>
           <form id="child-form" class="inline-form">
             <div>
@@ -69,22 +91,19 @@
           </div>
         </div>
 
-        <div class="panel">
-          <div class="section-heading">
-            <h2>Thiết bị đã ghép</h2>
-            <button id="refresh-devices" class="secondary" type="button">Làm mới</button>
-          </div>
-          <p>Trạng thái được cập nhật mỗi phút theo nhịp tim của thiết bị.</p>
-          <ul id="device-list" class="device-list"></ul>
+        </div>
+        <div class="quick-links">
+          <p><a href="policy.html">Cấu hình luật và xem nhật ký thay đổi →</a></p>
+          <p><a href="reports.html">Báo cáo sử dụng và đồng hành cùng con →</a></p>
         </div>
       </section>
-
       <section class="panel diagnostics" aria-labelledby="ping-title">
         <h2 id="ping-title">Kiểm tra kết nối</h2>
         <button id="ping-button" class="secondary" type="button">Ping máy chủ</button>
         <p id="ping-status" role="status" aria-live="polite">Chưa kiểm tra kết nối.</p>
         <pre id="ping-log" aria-label="Nhật ký kết nối"></pre>
       </section>
+      <footer class="page-footer"><p class="eyebrow">OGK · Công cụ đồng hành</p><p>Minh bạch với trẻ, gắn kết cùng gia đình.</p></footer>
     </main>
   </body>
 </html>

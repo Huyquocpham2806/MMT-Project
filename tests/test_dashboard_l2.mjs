@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { buildPolicy, domains, paint, categories } from '../dashboard/policy-model.mjs';
+import { createApi } from '../dashboard/api.mjs';
 
 const schedule = () => Array.from({ length: 7 }, () => Array(48).fill(1));
 const values = () => ({ child_id: 'ch_01', set_by: 'Mẹ', weekday: '90', weekend: '120',
@@ -66,8 +67,8 @@ function element() {
 }
 async function startPage(search = '', cookie = 'csrf_token=test-local') {
   const elements = new Map(); const calls = [];
-  const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/, '');
-  runInNewContext(source, {
+  const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
+  const context = {
     categories, paint, buildPolicy, URLSearchParams, location: { search },
     document: {
       cookie, querySelector: () => null,
@@ -87,7 +88,9 @@ async function startPage(search = '', cookie = 'csrf_token=test-local') {
       return { ok: true, status: data ? 200 : 204, json: async () => data };
     },
     console: { info() {} },
-  });
+  };
+  context.api = createApi({ fetcher: context.fetch, document: context.document });
+  runInNewContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
   return { elements, calls };
 }

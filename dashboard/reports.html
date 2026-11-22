@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OGK · Báo cáo và đồng hành</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="vendor/chart.umd.min.js" defer></script>
+  <script type="module" src="reports.mjs"></script>
+</head>
+<body class="reports-page">
+<a class="skip-link" href="#main-content">Đến nội dung chính</a>
+<aside class="site-nav parent-only" aria-label="Điều hướng chính">
+  <a class="brand" href="index.html" aria-label="OGK · Gia đình">
+    <svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="12" cy="12" r="4"/><circle cx="25" cy="16" r="3"/><path d="M5 28v-3a7 7 0 0 1 14 0v3m1-5a6 6 0 0 1 11 3v2"/></svg>
+    <span>OGK<small>Đồng hành cùng con</small></span>
+  </a>
+  <nav>
+    <a href="index.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10H3Z M9 20v-7h6v7"/></svg>Gia đình</a>
+    <a href="policy.html"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="16" rx="2"/><path d="M8 3v4m8-4v4M4 11h16m-11 4h2m3 0h2m-7 3h2"/></svg>Luật dùng máy</a>
+    <a href="reports.html" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3v17h17M9 16v-5m5 5V7m5 9V4"/></svg>Báo cáo</a>
+  </nav>
+  <p class="nav-note">Lắng nghe con,<br>cùng nhìn lại mỗi ngày.</p>
+</aside>
+<main id="main-content" class="layout" tabindex="-1">
+  <header class="header"><div>
+    <h1 id="title">Báo cáo sử dụng</h1>
+    <p id="intro">Cùng con xem thời gian sử dụng và trao đổi về luật của gia đình.</p>
+    <div class="header-links"><a class="parent-only" href="index.html">Gia đình</a><a id="audit-link" href="policy.html">Nhật ký đổi luật</a></div>
+  </div></header>
+  <section class="panel report-toolbar">
+    <div><label for="report-child">Hồ sơ</label><select id="report-child" disabled></select></div>
+    <div id="range-control"><label for="range">Khoảng báo cáo</label>
+      <select id="range"><option value="day">Hôm nay</option><option value="week">Tuần này</option></select>
+    </div>
+    <button id="refresh-report" type="button" disabled>Làm mới báo cáo</button>
+    <div class="report-shortcuts"><a href="#commands-panel" class="parent-only">Yêu cầu và điều khiển</a><p id="child-link-row" hidden><a id="child-link">Hôm nay em đã dùng gì →</a></p></div>
+  </section>
+  <p id="report-status" class="status" role="status" aria-live="polite"></p>
+  <section id="commands-panel" class="panel" hidden>
+    <h2>Lệnh khẩn và lời nhắn của con</h2>
+    <p>Server nhận lệnh chưa có nghĩa máy trẻ đã thực thi. Thời gian dưới 5 giây cần đo khi chạy đủ hệ thống.</p>
+    <fieldset id="emergency-controls"><legend>Điều khiển thiết bị và phản hồi</legend>
+      <div class="control-layout"><div>
+      <div class="command-buttons">
+        <button id="lock-now" type="button" disabled>Khóa ngay</button>
+        <button id="unlock-now" type="button" class="secondary" disabled>Mở khóa</button>
+        <button id="add-time" type="button" disabled>+15 phút</button>
+      </div>
+      <p id="command-status" role="status" aria-live="polite"></p>
+      </div><div class="requests-column">
+      <div class="section-heading">
+      <h3>Yêu cầu của trẻ</h3>
+      <button id="refresh-requests" type="button" class="secondary" disabled>Làm mới yêu cầu</button>
+      </div>
+      <p id="request-status" role="status" aria-live="polite"></p>
+      <div id="requests"></div>
+      </div></div>
+    </fieldset>
+  </section>
+  <section id="report-data" class="panel" hidden>
+    <h2 id="summary-title">Thời gian sử dụng</h2>
+    <div class="report-stats"><p id="total"></p><p id="blocked"></p></div>
+    <div class="chart-frame"><canvas id="usage-chart" role="img" aria-label="Biểu đồ thời gian sử dụng; số liệu bên dưới"></canvas></div>
+    <p id="chart-note"></p>
+    <details><summary>Số liệu biểu đồ (UTC)</summary><ul id="buckets"></ul></details>
+    <div class="auth-grid rankings">
+      <section><h3>Top 10 ứng dụng</h3><ol id="top-apps"></ol></section>
+      <section><h3>Top 10 tên miền</h3><ol id="top-domains"></ol></section>
+    </div>
+  </section>
+  <section id="delete-panel" class="panel" hidden>
+    <div><h2>Quản lý dữ liệu</h2>
+    <p>Hai bước xác nhận trước khi gửi yêu cầu xóa đến Server.</p></div>
+    <button id="delete-data" class="danger" type="button" disabled>Xóa toàn bộ dữ liệu của con tôi</button>
+    <p id="delete-status" role="status" aria-live="polite"></p>
+  </section>
+  <footer class="page-footer"><p class="eyebrow">OGK · Minh bạch cùng nhau</p><p>Để mỗi cuộc trò chuyện bắt đầu từ sự thấu hiểu.</p></footer>
+</main></body></html>
