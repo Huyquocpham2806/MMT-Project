@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css">
+  <script type="module" src="policy.mjs"></script>
+</head>
+<body><main class="layout">
+  <a href="index.html">← Gia đình</a><h1>Luật dùng máy của em</h1>
+  <p id="status" role="status" aria-live="polite"></p>
+  <section class="panel">
+    <label for="child">Hồ sơ trẻ</label><select id="child" disabled></select>
+    <p id="draft-note">Đây là bản nháp mới, chưa phải luật hiện tại. Kiểm tra đầy đủ trước khi lưu thay thế các mục đang chỉnh.</p>
+    <form id="policy-form">
+      <label>Người đặt luật<input name="set_by" required maxlength="80" placeholder="Ví dụ: Mẹ"></label>
+      <label>Phút mỗi ngày thường<input name="weekday" type="number" min="0" max="1440" value="90" required></label>
+      <label>Phút mỗi ngày cuối tuần<input name="weekend" type="number" min="0" max="1440" value="120" required></label>
+      <fieldset><legend>Lịch tuần · mỗi ô 30 phút</legend>
+        <p>Ô xanh: được dùng. Bấm, kéo hoặc vuốt để tô. Dùng Tab và phím cách để đổi từng ô.</p>
+        <div class="schedule-scroll"><div id="schedule" class="schedule"></div></div>
+      </fieldset>
+      <label>Ứng dụng chặn · mỗi dòng: tên.exe | SHA-256 | lý do
+        <textarea name="apps" rows="4" placeholder="game.exe | mã băm 64 ký tự | Trò chơi ngoài giờ"></textarea>
+      </label>
+      <label>Miền chặn · mỗi dòng một miền<textarea name="blocked" rows="3"></textarea></label>
+      <label>Miền được phép · mỗi dòng một miền<textarea name="allowed" rows="3"></textarea></label>
+      <label>Cổng trường học và dịch vụ khẩn cấp luôn được phép<textarea name="exempt" rows="3">school.example.edu.vn
+111.gov.vn</textarea></label>
+      <p>Thay miền trường mẫu bằng cổng trường của em. Tổng đài 111 và cuộc gọi khẩn cấp của hệ điều hành luôn được miễn chặn.</p>
+      <fieldset id="categories"><legend>Nhóm tên miền cần chặn</legend></fieldset>
+      <label><input name="safesearch" type="checkbox" checked> Bật SafeSearch</label>
+      <label><input name="confirm" type="checkbox" required> Tôi đã kiểm tra bản nháp và các miền cần miễn chặn.</label>
+      <button id="save" type="submit" disabled>Lưu luật</button>
+    </form>
+  </section>
+  <section class="panel"><h2>Ai đã thay đổi luật?</h2>
+    <p>Em và phụ huynh đều được xem các thay đổi.</p>
+    <p><a id="child-audit-link" hidden>Em xem nhật ký của mình →</a></p>
+    <button id="audit-refresh" type="button" disabled>Tải nhật ký</button>
+    <div id="audit" aria-live="polite"></div>
+  </section>
+</main></body></html>

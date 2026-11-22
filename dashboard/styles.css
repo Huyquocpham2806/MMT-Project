@@ -92,6 +92,16 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 
 [hidden] { display: none !important; }
 
+textarea { width: 100%; font: inherit; padding: 0.65rem; border: 1px solid #78948f; border-radius: 0.6rem; }
+input[type="checkbox"] { width: auto; min-height: auto; }
+fieldset { min-width: 0; border: 1px solid #78948f; border-radius: 0.6rem; }
+.schedule-scroll { overflow-x: auto; padding-bottom: 1rem; }
+.schedule { display: grid; grid-template-columns: 6rem repeat(48, 3.2rem); gap: 3px; width: max-content; touch-action: none; }
+.schedule strong { align-self: center; }
+.time-cell { min-height: 2.75rem; padding: 0.2rem; font-size: 0.75rem; background: #e3e8e6; color: #183148; }
+.time-cell[aria-pressed="true"] { background: #126d62; color: white; }
+.audit-entry { border-top: 1px solid #78948f; overflow-wrap: anywhere; }
+
 @media (max-width: 38rem) {
   .layout { padding-top: 1rem; }
   .header, .section-heading, .inline-form { flex-direction: column; align-items: stretch; }
