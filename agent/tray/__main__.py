@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
+import queue
 import threading
 from typing import Protocol
+
+from agent.tray.l3 import (
+    Countdown,
+    LocalClient,
+    PRIVACY,
+    block_explanation,
+    idle_seconds,
+    lock_workstation,
+)
 
 LOGGER = logging.getLogger(__name__)
 WELCOME = "Ứng dụng đồng hành OGK đang chạy để hỗ trợ em quản lý thời gian"
@@ -28,6 +39,98 @@ def show_welcome() -> None:
     root.mainloop()
 
 
+def show_session(icon: TrayIcon) -> None:
+    """Keep Tk on one thread; HTTP polling never blocks its event loop."""
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.title("OGK · Đồng hành cùng em")
+    root.protocol("WM_DELETE_WINDOW", root.iconify)
+    tk.Label(root, text=WELCOME, wraplength=360, padx=20, pady=12).pack()
+    text = tk.StringVar(value="Đang kết nối dịch vụ OGK…")
+    tk.Label(root, textvariable=text, wraplength=360, padx=20, pady=12).pack()
+    tk.Button(root, text="Ứng dụng này ghi nhận gì về em", command=lambda: messagebox.showinfo(
+        "OGK ghi nhận gì?", PRIVACY, parent=root
+    )).pack(pady=12)
+    countdown = Countdown()
+    results: queue.Queue = queue.Queue(maxsize=1)
+    stopped = threading.Event()
+    last_block = None
+
+    def poll() -> None:
+        try:
+            client = LocalClient(os.environ.get("OGK_LOCAL_TOKEN", ""))
+            while not stopped.is_set():
+                try:
+                    status = client.status()
+                    # Idle is measured locally only: CONTRACT has no upload field yet.
+                    idle_seconds()
+                    results.put(status)
+                except Exception:
+                    results.put(None)
+                stopped.wait(1)
+        except ValueError:
+            results.put(None)
+
+    def tick() -> None:
+        nonlocal last_block
+        if not icon.visible:
+            LOGGER.error("[L3][agent] Tray invisible; stopping UI")
+            stopped.set()
+            icon.stop()
+            root.destroy()
+            return
+        try:
+            status = results.get_nowait()
+        except queue.Empty:
+            root.after(100, tick)
+            return
+        try:
+            if status is None:
+                countdown.deadline = None
+                raise ValueError("Không kết nối được Service")
+            block = status.get("last_block")
+            try:
+                explanation = block_explanation(block) if block else ""
+                if status.get("remaining_min") == 0 and not explanation:
+                    raise ValueError("Thiếu lý do/người đặt luật khóa máy")
+            except ValueError:
+                countdown.deadline = None
+                text.set("Chưa có đủ lý do và người đặt luật. Hãy nhờ bố mẹ kiểm tra OGK.")
+                root.after(100, tick)
+                return
+            label, notices, should_lock = countdown.update(status)
+            text.set(label)
+            for notice in notices:
+                # Nonmodal windows keep the grace timer running while a notice is open.
+                popup = tk.Toplevel(root)
+                popup.title("OGK · Nhắc em lưu bài")
+                tk.Label(popup, text=notice, wraplength=340, padx=20, pady=20).pack()
+                LOGGER.info("[L3][agent] Quota warning displayed")
+            if block and block != last_block:
+                popup = tk.Toplevel(root)
+                popup.title("OGK · Vì sao bị chặn?")
+                tk.Label(popup, text=explanation, wraplength=340, padx=20, pady=20).pack()
+                LOGGER.info("[L3][agent] Block explanation displayed")
+            last_block = block
+            if should_lock:
+                lock_workstation()
+                countdown.locked = True
+                LOGGER.info("[L3][agent] User session lock requested")
+        except Exception:
+            text.set("Chưa đọc được trạng thái OGK. Hãy nhờ bố mẹ kiểm tra kết nối.")
+            LOGGER.warning("[L3][agent] Status/lock unavailable")
+        root.after(100, tick)
+
+    threading.Thread(target=poll, daemon=True).start()
+    root.after(100, tick)
+    try:
+        root.mainloop()
+    finally:
+        stopped.set()
+
+
 def on_ready(icon: TrayIcon) -> None:
     """Show the notice only after the tray icon is visibly running."""
     if not icon.visible:
@@ -35,7 +138,15 @@ def on_ready(icon: TrayIcon) -> None:
         icon.stop()
         return
     LOGGER.info("[L0][agent] Tray icon visible")
-    threading.Thread(target=show_welcome, daemon=True).start()
+    def session() -> None:
+        try:
+            show_session(icon)
+        except Exception:
+            LOGGER.error("[L3][agent] Session UI failed; stopping tray")
+        finally:
+            icon.stop()
+
+    threading.Thread(target=session, daemon=True).start()
 
 
 def run() -> None:
@@ -52,7 +163,11 @@ def run() -> None:
 
     icon = pystray.Icon("OGK", icon_image, "OGK · Công cụ đồng hành")
     try:
-        icon.run(setup=on_ready)
+        def setup(visible_icon: TrayIcon) -> None:
+            visible_icon.visible = True
+            on_ready(visible_icon)
+
+        icon.run(setup=setup)
     except Exception:
         LOGGER.exception("[L0][agent] Tray icon failed; stopping")
         raise

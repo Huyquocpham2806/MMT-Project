@@ -8,3 +8,4 @@
 | 2026-11-13 | Tuấn | Codex (GPT-6) | L0: nút Ping Web và khung Tray UI | Node test 2/2, pytest Tray 2/2; đối chiếu phạm vi file |
 | 2026-11-13 | Tuấn | Codex (GPT-6) | L1: giao diện đăng nhập, hồ sơ trẻ, mã ghép đôi, trạng thái thiết bị; Chart.js nội bộ | Node test luồng L1, kiểm tra màn hình 375px và đối chiếu endpoint với CONTRACT.md |
 | 2026-11-21 | Tuấn | Codex | L2: cấu hình luật, lịch tuần, audit phụ huynh/trẻ, CSV miền an toàn | 15/15 Node test L0–L2, kiểm tra cú pháp và diff; giới hạn tích hợp ghi trong L2_TUAN.md |
+| 2026-11-22 | Tuấn | Codex | L3: Tray đếm giờ/cảnh báo/ân hạn, Win32 idle/lock, giải thích chặn, quyền riêng tư; script đo DNS | 16 test unittest (gồm hồi quy gate tray), 15 Node test; Win32/DNS dùng mock, chưa đo mạng hay khóa máy thật; điểm nối Service ghi trong L3_TUAN.md |
