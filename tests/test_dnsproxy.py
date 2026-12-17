@@ -312,3 +312,38 @@ def test_second_level_domain_extraction_hot_reload_and_malformed_packet() -> Non
 
     # Goi tin DNS hong khong lam sap proxy.
     assert engine.handle_dns_packet(b"\x00\x01broken") == b""
+
+
+def test_dns_flood_qps_limit_oversized_packet_and_self_loop_guard() -> None:
+    """Chong tan cong DNS flood (REFUSED), goi qua lon, ten mien sai nhan va vong lap DNS."""
+    import pytest
+
+    from agent.dnsproxy import MAX_DNS_PACKET_BYTES, normalize_domain
+
+    assert normalize_domain(".bad.example.com") == ""
+    assert normalize_domain("a..example.com") == ""
+    assert normalize_domain("bad\x00domain.com") == ""
+
+    mono = [10.0]
+    engine = DNSFilterEngine(
+        device_id="dev_01",
+        policy=DNSPolicy.from_policy_dict({"domain_rules": {"blocked": ["example-games.test"]}}),
+        max_qps=2,
+        monotonic_fn=lambda: mono[0],
+    )
+    assert engine.handle_dns_packet(b"A" * (MAX_DNS_PACKET_BYTES + 1)) == b""
+
+    pkt = DNSRecord.question("example-games.test", "A").pack()
+    assert DNSRecord.parse(engine.handle_dns_packet(pkt)).header.rcode == RCODE.NXDOMAIN
+    assert DNSRecord.parse(engine.handle_dns_packet(pkt)).header.rcode == RCODE.NXDOMAIN
+    # Truy van thu 3 trong cung 1 giay vuot max_qps=2 -> tra REFUSED.
+    assert DNSRecord.parse(engine.handle_dns_packet(pkt)).header.rcode == RCODE.REFUSED
+
+    # Chong cau hinh vong lap upstream == listen.
+    loop_engine = DNSFilterEngine(
+        device_id="dev_01",
+        upstream_host="127.0.0.1",
+        upstream_port=5353,
+    )
+    with pytest.raises(ValueError):
+        DNSProxyServer(loop_engine, listen_host="127.0.0.1", listen_port=5353)

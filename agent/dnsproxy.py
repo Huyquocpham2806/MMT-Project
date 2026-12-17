@@ -22,7 +22,9 @@ import socket
 import socketserver
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,6 +82,8 @@ DOH_BLOCK_DOMAINS: frozenset[str] = frozenset(
 SAFESEARCH_TARGETS: dict[str, str] = {
     "google.com": "forcesafesearch.google.com",
     "www.google.com": "forcesafesearch.google.com",
+    "m.google.com": "forcesafesearch.google.com",
+    "encrypted.google.com": "forcesafesearch.google.com",
     "google.com.vn": "forcesafesearch.google.com",
     "www.google.com.vn": "forcesafesearch.google.com",
     "bing.com": "strict.bing.com",
@@ -119,6 +123,8 @@ _TWO_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
 )
 
 _FORBIDDEN_URL_TOKENS = ("http://", "https://", "/", "\\", "?", "&")
+MAX_DNS_PACKET_BYTES = 4096
+_MAX_RECENT_QUERIES_CACHE = 4096
 
 DecisionAction = Literal["allow", "block", "safesearch"]
 UpstreamForwardFn = Callable[[bytes], bytes]
@@ -130,11 +136,16 @@ def _format_utc_iso(dt_utc: datetime) -> str:
 
 
 def normalize_domain(raw: str) -> str:
-    """Chuan hoa ten mien ve chu thuong, bo dau cham cuoi va loai bo gia tri chua URL."""
+    """Chuan hoa ten mien ve chu thuong, loai bo URL, nhan rong va ky tu dieu khien."""
     cleaned = raw.strip().lower().rstrip(".")
-    if not cleaned or len(cleaned) > 253:
+    if not cleaned or len(cleaned) > 253 or cleaned.startswith("."):
         return ""
     if any(tok in cleaned for tok in _FORBIDDEN_URL_TOKENS):
+        return ""
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
+        return ""
+    labels = cleaned.split(".")
+    if any(not label or len(label) > 63 for label in labels):
         return ""
     return cleaned
 
@@ -295,6 +306,7 @@ class DNSFilterEngine:
     on_event: Callable[[dict[str, Any]], None] | None = None
     on_block: Callable[[dict[str, str]], None] | None = None
     query_dedup_sec: float = 0.0
+    max_qps: int = 300
     monotonic_fn: Callable[[], float] = time.monotonic
     wall_clock_fn: Callable[[], datetime] = field(default_factory=lambda: lambda: datetime.now(UTC))
 
@@ -302,6 +314,7 @@ class DNSFilterEngine:
         self._lock = threading.RLock()
         self._last_block: dict[str, str] | None = None
         self._recent_queries_mono: dict[str, float] = {}
+        self._qps_window: deque[float] = deque()
         if isinstance(self.policy, dict):
             self.policy = DNSPolicy.from_policy_dict(self.policy)
         if not self.category_map:
@@ -458,6 +471,14 @@ class DNSFilterEngine:
                 last_ts = self._recent_queries_mono.get(subject)
                 if last_ts is not None and (now_mono - last_ts) < self.query_dedup_sec:
                     return
+                # Gioi han kich thuoc bang dedup de chong tan cong tran RAM bang ten mien ngau nhien.
+                if len(self._recent_queries_mono) >= _MAX_RECENT_QUERIES_CACHE:
+                    cutoff = now_mono - self.query_dedup_sec
+                    self._recent_queries_mono = {
+                        k: ts for k, ts in self._recent_queries_mono.items() if ts >= cutoff
+                    }
+                    if len(self._recent_queries_mono) >= _MAX_RECENT_QUERIES_CACHE:
+                        self._recent_queries_mono.clear()
                 self._recent_queries_mono[subject] = now_mono
 
         event = {
@@ -472,11 +493,16 @@ class DNSFilterEngine:
         if self.on_event is not None:
             self.on_event(event)
 
-    def _forward_upstream(self, raw_query: bytes, expected_txid: int) -> bytes:
-        """Chuyen tiep goi DNS toi may chu upstream va kiem tra khop transaction ID.
+    def _forward_upstream(
+        self,
+        raw_query: bytes,
+        expected_txid: int,
+        expected_qname: str | None = None,
+    ) -> bytes:
+        """Chuyen tiep goi DNS toi may chu upstream va kiem tra khop txid + qname.
 
-        Ly do bao mat: Kiem tra ``reply.header.id == expected_txid`` giup giam nguy co
-        chap nhan goi DNS phan hoi gia mao (off-path spoofing).
+        Ly do bao mat: Kiem tra ``reply.header.id == expected_txid`` va ten mien truy van
+        giup chong chap nhan goi DNS phan hoi gia mao (off-path spoofing).
         """
         if self.upstream_forward_fn is not None:
             raw_reply = self.upstream_forward_fn(raw_query)
@@ -489,6 +515,10 @@ class DNSFilterEngine:
         parsed_reply = DNSRecord.parse(raw_reply)
         if parsed_reply.header.id != expected_txid:
             raise ValueError("Upstream DNS reply transaction ID mismatch")
+        if expected_qname and parsed_reply.questions:
+            reply_qname = normalize_domain(str(parsed_reply.q.qname))
+            if reply_qname != normalize_domain(expected_qname):
+                raise ValueError("Upstream DNS reply question mismatch")
         return raw_reply
 
     def _build_safesearch_reply(self, request: DNSRecord, target_domain: str) -> bytes:
@@ -506,7 +536,9 @@ class DNSFilterEngine:
             target_qtype = QTYPE.AAAA if qtype == QTYPE.AAAA else QTYPE.A
             upstream_req = DNSRecord.question(target_fqdn, QTYPE[target_qtype])
             try:
-                raw_up = self._forward_upstream(upstream_req.pack(), upstream_req.header.id)
+                raw_up = self._forward_upstream(
+                    upstream_req.pack(), upstream_req.header.id, expected_qname=target_domain
+                )
                 parsed_up = DNSRecord.parse(raw_up)
                 for rr in parsed_up.rr:
                     reply.add_answer(rr)
@@ -518,13 +550,34 @@ class DNSFilterEngine:
                 )
         return reply.pack()
 
+    def _check_qps_limit(self) -> bool:
+        """Gioi han tan suat truy van DNS moi giay de chong tan cong DoS flood cuc bo (CWE-770)."""
+        if self.max_qps <= 0:
+            return True
+        now = self.monotonic_fn()
+        with self._lock:
+            cutoff = now - 1.0
+            while self._qps_window and self._qps_window[0] < cutoff:
+                self._qps_window.popleft()
+            if len(self._qps_window) >= self.max_qps:
+                return False
+            self._qps_window.append(now)
+            return True
+
     def handle_dns_packet(self, raw_packet: bytes) -> bytes:
         """Xu ly 1 goi tin truy van DNS dang bytes va tra ve goi tin phan hoi."""
+        if not raw_packet or len(raw_packet) > MAX_DNS_PACKET_BYTES:
+            return b""
         try:
             request = DNSRecord.parse(raw_packet)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("[L3][agent ] Malformed DNS packet ignored: %s", exc)
             return b""
+
+        if not self._check_qps_limit():
+            reply = request.reply()
+            reply.header.rcode = RCODE.REFUSED
+            return reply.pack()
 
         if not request.questions:
             reply = request.reply()
@@ -573,7 +626,7 @@ class DNSFilterEngine:
         # Cho phep -> chuyen tiep toi upstream DNS (1.1.1.1:53 hoac tuy chon).
         self._emit_event("domain_query", qname, policy)
         try:
-            return self._forward_upstream(raw_packet, request.header.id)
+            return self._forward_upstream(raw_packet, request.header.id, expected_qname=qname)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("[L3][agent ] Upstream DNS error for %s: %s", qname, exc)
             reply = request.reply()
@@ -582,23 +635,41 @@ class DNSFilterEngine:
             return reply.pack()
 
 
-class _ThreadingDNSUDPServer(socketserver.ThreadingUDPServer):
+class _PooledDNSUDPServer(socketserver.UDPServer):
+    """UDP Server dung ThreadPool co gioi han de chong DoS tran luong (CWE-400)."""
+
     allow_reuse_address = True
-    daemon_threads = True
 
     def __init__(
         self,
         server_address: tuple[str, int],
         engine: DNSFilterEngine,
+        max_workers: int = 32,
     ) -> None:
         self.engine = engine
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ogk-dns")
         super().__init__(server_address, _DNSUDPHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        self._pool.submit(self._handle_in_worker, request, client_address)
+
+    def _handle_in_worker(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001 - worker boundary delegates to socketserver.handle_error
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 class _DNSUDPHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         raw_packet, sock = self.request
-        server: _ThreadingDNSUDPServer = self.server  # type: ignore[assignment]
+        server: _PooledDNSUDPServer = self.server  # type: ignore[assignment]
         response = server.engine.handle_dns_packet(raw_packet)
         if response:
             sock.sendto(response, self.client_address)
@@ -613,11 +684,20 @@ class DNSProxyServer:
         *,
         listen_host: str = "127.0.0.1",
         listen_port: int = 53,
+        max_workers: int = 32,
     ) -> None:
+        # Chong vong lap DNS vo tan neu cau hinh nham upstream trung voi chinh proxy.
+        if (
+            listen_port != 0
+            and listen_host == engine.upstream_host
+            and listen_port == engine.upstream_port
+        ):
+            raise ValueError("DNS upstream khong duoc trung voi dia chi lang nghe cua DNS Proxy")
         self.engine = engine
         self.listen_host = listen_host
         self.listen_port = listen_port
-        self._server: _ThreadingDNSUDPServer | None = None
+        self.max_workers = max_workers
+        self._server: _PooledDNSUDPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -635,9 +715,10 @@ class DNSProxyServer:
         """Khoi dong DNS Proxy tren luong nen daemon."""
         if self.is_running:
             return
-        self._server = _ThreadingDNSUDPServer(
+        self._server = _PooledDNSUDPServer(
             (self.listen_host, self.listen_port),
             self.engine,
+            max_workers=self.max_workers,
         )
         self._thread = threading.Thread(
             target=self._server.serve_forever,

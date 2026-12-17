@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -76,6 +77,12 @@ _REQUIRED_EVENT_FIELDS = frozenset(
     {"ts", "device_id", "child_id", "type", "subject", "duration_sec", "policy_id"}
 )
 _MAX_IPC_BODY_BYTES = 16384
+_MAX_EVENT_QUEUE_SIZE = 50_000
+_MAX_PROCESSED_CMD_IDS = 512
+_IPC_AUTH_FAIL_LIMIT = 20
+_IPC_REQUEST_LIMIT = 10
+_IPC_RATE_WINDOW_SEC = 60.0
+_IPC_SOCKET_TIMEOUT_SEC = 5.0
 
 
 class PolicyVerificationError(RuntimeError):
@@ -198,9 +205,10 @@ class LocalAgentStore:
     khong xung dot khi tich hop 3 thanh vien.
     """
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, max_queue_size: int = _MAX_EVENT_QUEUE_SIZE) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_queue_size = max(10, int(max_queue_size))
         self._lock = threading.Lock()
         self._init_db()
 
@@ -232,6 +240,13 @@ class LocalAgentStore:
                     idempotency_key TEXT UNIQUE NOT NULL,
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS runtime_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 )
                 """)
 
@@ -287,6 +302,18 @@ class LocalAgentStore:
                 """,
                 (idem_key, json.dumps(stored, ensure_ascii=False), now_iso),
             )
+            # Gioi han hang doi SQLite theo FIFO de chong tan cong lam day o cung (CWE-770).
+            count_row = conn.execute("SELECT COUNT(*) FROM event_queue").fetchone()
+            total = int(count_row[0]) if count_row else 0
+            if total > self.max_queue_size:
+                excess = total - self.max_queue_size
+                conn.execute(
+                    """
+                    DELETE FROM event_queue
+                    WHERE id IN (SELECT id FROM event_queue ORDER BY id ASC LIMIT ?)
+                    """,
+                    (excess,),
+                )
         return idem_key
 
     def peek_events(self, limit: int = 100) -> list[tuple[int, dict[str, Any]]]:
@@ -317,6 +344,28 @@ class LocalAgentStore:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM event_queue")
 
+    def save_runtime_state(self, state: dict[str, Any]) -> None:
+        """Luu trang thai bo dem gio & moc UTC tin cay chong reset quota khi khoi dong lai may."""
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = json.dumps(state, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runtime_state (id, state_json, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    state_json=excluded.state_json,
+                    updated_at=excluded.updated_at
+                """,
+                (payload, now_iso),
+            )
+
+    def load_runtime_state(self) -> dict[str, Any] | None:
+        """Doc trang thai bo dem gio da luu truoc lan khoi dong lai."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT state_json FROM runtime_state WHERE id = 1").fetchone()
+        return json.loads(row[0]) if row else None
+
 
 # ----------------------------------------------------------------------
 # 2. Local IPC HTTP Server (127.0.0.1:47800, Service <-> Tray UI)
@@ -332,14 +381,55 @@ class _LocalIPCHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         core: OGKAgentCore,
         local_token: str,
+        *,
+        auth_fail_limit: int = _IPC_AUTH_FAIL_LIMIT,
+        request_limit: int = _IPC_REQUEST_LIMIT,
     ) -> None:
         self.core = core
         self.local_token = local_token
+        self._auth_fail_limit = auth_fail_limit
+        self._request_limit = request_limit
+        self._rate_lock = threading.Lock()
+        self._auth_failures: deque[float] = deque()
+        self._child_requests: deque[float] = deque()
         super().__init__(server_address, _LocalIPCRequestHandler)
+
+    def _prune(self, bucket: deque[float], now: float) -> None:
+        cutoff = now - _IPC_RATE_WINDOW_SEC
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+
+    def is_auth_rate_limited(self) -> bool:
+        """Chong do token Local IPC bang brute-force (CWE-307)."""
+        now = time.monotonic()
+        with self._rate_lock:
+            self._prune(self._auth_failures, now)
+            return len(self._auth_failures) >= self._auth_fail_limit
+
+    def record_auth_failure(self) -> None:
+        now = time.monotonic()
+        with self._rate_lock:
+            self._prune(self._auth_failures, now)
+            self._auth_failures.append(now)
+
+    def allow_child_request(self) -> bool:
+        """Gioi han tan suat POST /request de chong spam yeu cau lam tran DB/Dashboard."""
+        now = time.monotonic()
+        with self._rate_lock:
+            self._prune(self._child_requests, now)
+            if len(self._child_requests) >= self._request_limit:
+                return False
+            self._child_requests.append(now)
+            return True
 
 
 class _LocalIPCRequestHandler(BaseHTTPRequestHandler):
     """Xu ly API noi bo 127.0.0.1:47800 cho Tray UI (CONTRACT.md muc 5)."""
+
+    def setup(self) -> None:
+        super().setup()
+        # Dat timeout socket de vo hieu hoa tan cong Slowloris giu ket noi mo vo han.
+        self.connection.settimeout(_IPC_SOCKET_TIMEOUT_SEC)
 
     def log_message(self, format: str, *args: Any) -> None:
         # Khong in log truy cap HTTP mac dinh ra stderr va tuyet doi khong log token/note.
@@ -364,8 +454,18 @@ class _LocalIPCRequestHandler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         return None
 
+    def _is_valid_host_header(self) -> bool:
+        """Chi chap nhan Host loopback de chong tan cong DNS Rebinding tu trinh duyet."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return True
+        hostname = host.split(":", maxsplit=1)[0]
+        return hostname in ("127.0.0.1", "localhost")
+
     def _is_authorized(self) -> bool:
-        """Kiem tra token Local IPC theo thoi gian hang so (chong truy cap tu app la)."""
+        """Kiem tra Host loopback va token Local IPC theo thoi gian hang so."""
+        if not self._is_valid_host_header():
+            return False
         server: _LocalIPCHTTPServer = self.server  # type: ignore[assignment]
         return verify_local_token(server.local_token, self._extract_token())
 
@@ -393,9 +493,20 @@ class _LocalIPCRequestHandler(BaseHTTPRequestHandler):
             return None
         return data
 
-    def do_GET(self) -> None:
+    def _check_auth_and_rate_limit(self) -> bool:
+        """Kiem tra gioi han brute-force truoc, sau do xac thuc Host & token."""
+        server: _LocalIPCHTTPServer = self.server  # type: ignore[assignment]
+        if server.is_auth_rate_limited():
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "too_many_requests"})
+            return False
         if not self._is_authorized():
+            server.record_auth_failure()
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if not self._check_auth_and_rate_limit():
             return
 
         server: _LocalIPCHTTPServer = self.server  # type: ignore[assignment]
@@ -410,8 +521,7 @@ class _LocalIPCRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
     def do_POST(self) -> None:
-        if not self._is_authorized():
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        if not self._check_auth_and_rate_limit():
             return
 
         server: _LocalIPCHTTPServer = self.server  # type: ignore[assignment]
@@ -434,11 +544,14 @@ class _LocalIPCRequestHandler(BaseHTTPRequestHandler):
             if tray_visible is not None and not isinstance(tray_visible, bool):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_tray_visible"})
                 return
-            server.core.report_idle(float(idle_raw), tray_visible=tray_visible)
-            self._send_json(HTTPStatus.OK, {"status": "ok", "idle_sec": float(idle_raw)})
+            effective_idle = server.core.report_idle(float(idle_raw), tray_visible=tray_visible)
+            self._send_json(HTTPStatus.OK, {"status": "ok", "idle_sec": effective_idle})
             return
 
         if path == "/request":
+            if not server.allow_child_request():
+                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "too_many_requests"})
+                return
             kind = str(body.get("kind") or "").strip().lower()
             subject = str(body.get("subject") or "").strip().lower()
             note = str(body.get("note") or "").strip()
@@ -659,8 +772,18 @@ class OGKAgentCore:
         self._blocked_count_today: int = 0
         self._last_app_scan_mono: float = self._monotonic_fn() - self.config.app_scan_interval_sec
         self._last_dns_check_mono: float = self._monotonic_fn()
+        self._last_state_save_mono: float = self._monotonic_fn()
         self._last_lock_attempt_mono: float | None = None
+        self._processed_command_ids: deque[str] = deque(maxlen=_MAX_PROCESSED_CMD_IDS)
+        self._processed_command_set: set[str] = set()
         self._threads: list[threading.Thread] = []
+
+        # Khoi phuc thoi luong da dung trong ngay & moc UTC cao nhat (chong reboot/lui BIOS clock).
+        saved_state = self.store.load_runtime_state()
+        if saved_state is not None:
+            rollback_event = self.timekeeper.restore_state(saved_state)
+            if rollback_event is not None:
+                self._record_event(rollback_event)
 
     def _load_initial_policy(self, default_child_id: str) -> dict[str, Any]:
         """Nap Policy da luu trong cache SQLite khi khoi dong offline (L2)."""
@@ -733,11 +856,15 @@ class OGKAgentCore:
         secret_device: str | None = None,
         require_hmac: bool = False,
         persist: bool = True,
+        allow_downgrade: bool = False,
     ) -> None:
-        """Xac thuc HMAC va nap nong Policy dong bo cho timekeeper, appctl & dnsproxy (L2).
+        """Xac thuc HMAC, chong ha cap phien ban va nap nong Policy (L2).
 
-        Ly do bao mat: Kiem tra chu ky HMAC-SHA256 truoc khi ap dung hoac luu cache;
-        neu sai 1 ky tu se tu choi ngay va giu nguyen chinh sach hop le truoc do (IT05).
+        Ly do bao mat:
+        1. Kiem tra chu ky HMAC-SHA256 bang so sanh thoi gian hang so (chong sua 1 ky tu - IT05).
+        2. Chong tan cong phat lai / ha cap chinh sach (Policy Rollback / Replay - CWE-294):
+           tu choi ban Policy cu co ``policy_version < current_version`` du chu ky van hop le.
+        3. Rang buoc dung ``child_id`` cua thiet bi da ghep doi (chong danh trao ho so tre).
         """
         effective_secret = secret_device or getattr(
             getattr(self.sync_client, "credentials", None), "secret_device", None
@@ -750,6 +877,27 @@ class OGKAgentCore:
                 policy.get("policy_version"),
             )
             raise PolicyVerificationError("Policy HMAC verification failed")
+
+        new_version = int(policy.get("policy_version", 0))
+        if not allow_downgrade and new_version < self.policy_version:
+            LOGGER.warning(
+                "[L2][agent ] Policy rollback rejected: incoming v%d < current v%d",
+                new_version,
+                self.policy_version,
+            )
+            raise PolicyVerificationError("Policy version rollback rejected")
+
+        enrolled_child_id = getattr(
+            getattr(self.sync_client, "credentials", None), "child_id", None
+        )
+        incoming_child_id = str(policy.get("child_id") or "")
+        if enrolled_child_id and incoming_child_id and incoming_child_id != str(enrolled_child_id):
+            LOGGER.warning(
+                "[L2][agent ] Policy child_id mismatch (%s != %s); rejecting",
+                incoming_child_id,
+                enrolled_child_id,
+            )
+            raise PolicyVerificationError("Policy child_id mismatch")
 
         # Validate du 3 phan truoc khi ap dung de tranh cap nhat do dang.
         from agent.appctl import AppPolicy
@@ -780,7 +928,25 @@ class OGKAgentCore:
         )
 
     def handle_command(self, command: dict[str, Any]) -> list[dict[str, Any]]:
-        """Thuc thi lenh khan tu phu huynh (lock / unlock / add_time / purge) trong < 5s (L5)."""
+        """Thuc thi lenh khan tu phu huynh (lock / unlock / add_time / purge) trong < 5s (L5).
+
+        Ly do bao mat: Chong phat lai lenh (Command Replay - vi du nhan trung ``add_time``
+        qua ca WebSocket lan Heartbeat) bang bang dedup theo ``command["id"]``.
+        """
+        cmd_id = str(command.get("id") or "").strip()
+        if cmd_id:
+            with self._lock:
+                if cmd_id in self._processed_command_set:
+                    LOGGER.info(
+                        "[L5][agent ] Duplicate command id=%s ignored (anti-replay)", cmd_id
+                    )
+                    return []
+                if len(self._processed_command_ids) == self._processed_command_ids.maxlen:
+                    evicted = self._processed_command_ids.popleft()
+                    self._processed_command_set.discard(evicted)
+                self._processed_command_ids.append(cmd_id)
+                self._processed_command_set.add(cmd_id)
+
         cmd = str(command.get("cmd") or "").strip().lower()
         if cmd == "purge":
             with self._lock:
@@ -814,7 +980,14 @@ class OGKAgentCore:
             self._lock_workstation_fn()
         elif cmd in ("unlock", "add_time"):
             self._last_lock_attempt_mono = None
+            self.persist_runtime_state()
         return events
+
+    def persist_runtime_state(self) -> None:
+        """Luu trang thai bo dem gio hien tai xuong SQLite WAL cuc bo."""
+        with self._lock:
+            snapshot = self.timekeeper.export_state()
+        self.store.save_runtime_state(snapshot)
 
     # ------------------------------------------------------------------
     # Giao tiep Local IPC (Service <-> Tray UI) va minh bach NT1
@@ -826,11 +999,28 @@ class OGKAgentCore:
             self._tray_last_seen_mono = self._monotonic_fn()
             self._tray_missing_since_mono = None
 
-    def report_idle(self, idle_sec: float, *, tray_visible: bool | None = None) -> None:
-        """Nhan thoi gian idle (va trang thai hien thi tray) tu Tray UI."""
+    def report_idle(self, idle_sec: float, *, tray_visible: bool | None = None) -> float:
+        """Nhan thoi gian idle (va trang thai hien thi tray) tu Tray UI.
+
+        Ly do bao mat: Chan gia mao ``idle_sec`` nhay coc vo ly (vi du nhay tu 0s len 9999s
+        chi trong 1 giay de dong bang bo dem gio) bang cach gioi han muc tang toi da theo
+        thoi gian monotonic thuc troi qua.
+        """
         now_mono = self._monotonic_fn()
+        clamped = min(max(0.0, float(idle_sec)), 86400.0)
         with self._lock:
-            self._last_idle_sec = max(0.0, float(idle_sec))
+            if self._last_idle_report_mono is not None:
+                elapsed = max(0.0, now_mono - self._last_idle_report_mono)
+                max_plausible = self._last_idle_sec + elapsed + 5.0
+                if clamped > max_plausible:
+                    LOGGER.warning(
+                        "[L3][agent ] Implausible idle_sec jump (%.1fs -> %.1fs in %.1fs); clamped",
+                        self._last_idle_sec,
+                        clamped,
+                        elapsed,
+                    )
+                    clamped = max_plausible
+            self._last_idle_sec = clamped
             self._last_idle_report_mono = now_mono
             self._tray_last_seen_mono = now_mono
             self._tray_missing_since_mono = None
@@ -839,6 +1029,7 @@ class OGKAgentCore:
         if tray_visible is False:
             LOGGER.error("[L3][agent ] Tray UI reported invisible; stopping agent (NT1)")
             self.request_stop("tray_invisible")
+        return clamped
 
     def get_local_status(self) -> dict[str, Any]:
         """Tra ve payload JSON dung chuan ``GET /status`` cho Tray UI."""
@@ -1034,6 +1225,11 @@ class OGKAgentCore:
             if scan_res.last_block is not None:
                 self._on_enforcement_block(scan_res.last_block)
 
+        # Luu dinh ky trang thai bo dem gio moi 10s (chong reset quota khi tat nong/reboot may).
+        if (now_mono - self._last_state_save_mono) >= 10.0:
+            self._last_state_save_mono = now_mono
+            self.persist_runtime_state()
+
         # Watchdog DNS card mang (M3 - chong doi DNS thu cong sang 8.8.8.8).
         if (
             self.config.manage_system_dns
@@ -1187,6 +1383,11 @@ class OGKAgentCore:
             self.ipc_server.stop()
         if self.config.manage_system_dns:
             restore_interface_dns_dhcp(self.config.network_interface)
+
+        try:
+            self.persist_runtime_state()
+        except OSError as exc:
+            LOGGER.warning("[L3][agent ] Could not persist runtime state on shutdown: %s", exc)
 
         LOGGER.info("[L0][agent ] OGK Agent stopped cleanly (reason=%s)", self.stop_reason)
 

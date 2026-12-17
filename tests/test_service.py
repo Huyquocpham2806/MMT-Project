@@ -482,3 +482,175 @@ def test_full_agent_lifecycle_dns_block_propagates_to_ipc_status_and_event_queue
         )
     finally:
         core.stop()
+
+
+def test_reboot_clock_rollback_persists_quota_and_ipc_blocks_dns_rebinding(
+    tmp_path: Path,
+) -> None:
+    """Chong reboot + lui dong ho reset quota va chong DNS Rebinding tren Local IPC."""
+    token = "tok-hardening-test-123"
+    mono1 = [100.0]
+    wall1 = [datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC)]  # Thu 2 08:00 VN
+    pol = build_default_policy(child_id="ch_01", policy_id="pol_h", set_by="Mẹ", version=1)
+    pol["daily_quota_min"] = {"weekday": 30, "weekend": 60}
+
+    tk1 = Timekeeper(
+        device_id="dev_01",
+        policy=pol,
+        monotonic_fn=lambda: mono1[0],
+        wall_clock_fn=lambda: wall1[0],
+        local_tz=VN_TZ,
+    )
+    core1 = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_01",
+            data_dir=tmp_path,
+            local_token=token,
+            enable_ipc=False,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        timekeeper=tk1,
+        monotonic_fn=lambda: mono1[0],
+        wall_clock_fn=lambda: wall1[0],
+    )
+    core1.apply_policy(pol, persist=True)
+    # Tre dung 20 phut (1200s) roi may tat / khoi dong lai.
+    mono1[0] += 1200.0
+    wall1[0] += timedelta(seconds=1200)
+    core1.timekeeper.tick()
+    core1.stop()
+
+    # Khoi dong lai may voi dong ho Windows bi lui ve 1 ngay truoc -> phai giu nguyen 1200s da dung.
+    wall_tampered = datetime(2026, 11, 15, 1, 0, 0, tzinfo=UTC)
+    tk2 = Timekeeper(
+        device_id="dev_01",
+        policy=pol,
+        wall_clock_fn=lambda: wall_tampered,
+        local_tz=VN_TZ,
+    )
+    core2 = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_01",
+            data_dir=tmp_path,
+            local_token=token,
+            ipc_port=0,
+            enable_ipc=True,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        timekeeper=tk2,
+        wall_clock_fn=lambda: wall_tampered,
+    )
+    assert core2.timekeeper.used_sec_today == 1200
+    assert core2.timekeeper.clock_tamper_detected is True
+    assert any(ev["subject"] == "clock_tamper" for _, ev in core2.store.peek_events(limit=10))
+
+    # Kiem tra Local IPC tu choi Host gia mao (chong DNS Rebinding tu trinh duyet).
+    assert core2.ipc_server is not None
+    core2.ipc_server.start()
+    try:
+        code_rebind, _ = _http_json(
+            f"http://127.0.0.1:{core2.ipc_server.bound_port}/status",
+            headers={"X-OGK-Local-Token": token, "Host": "evil.example.test"},
+        )
+        assert code_rebind == 401
+    finally:
+        core2.stop()
+
+
+def test_anti_rollback_command_replay_queue_cap_idle_clamp_and_ipc_rate_limit(
+    tmp_path: Path,
+) -> None:
+    """Chong ha cap Policy (replay v1), phat lai lenh add_time, tran dia SQLite, gia mao idle & DoS IPC."""
+    secret_b64 = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+    pol_v1 = _sign_policy(
+        build_default_policy(child_id="ch_01", policy_id="pol_1", set_by="Mẹ", version=1),
+        secret_b64,
+    )
+    pol_v2 = build_default_policy(child_id="ch_01", policy_id="pol_2", set_by="Mẹ", version=2)
+    pol_v2["daily_quota_min"] = {"weekday": 30, "weekend": 60}
+    pol_v2 = _sign_policy(pol_v2, secret_b64)
+
+    mono = [100.0]
+    store = LocalAgentStore(tmp_path / "bounded.db", max_queue_size=10)
+    core = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_01",
+            data_dir=tmp_path,
+            local_token="tok-sec-all-123",
+            ipc_port=0,
+            enable_ipc=True,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        store=store,
+        monotonic_fn=lambda: mono[0],
+    )
+
+    # 1. Policy rollback bi tu choi (du chu ky HMAC cua v1 van hop le!).
+    core.apply_policy(pol_v2, secret_device=secret_b64, require_hmac=True)
+    assert core.policy_version == 2
+    with pytest.raises(PolicyVerificationError):
+        core.apply_policy(pol_v1, secret_device=secret_b64, require_hmac=True)
+    assert core.policy_version == 2
+
+    # 2. Phat lai lenh add_time cung id chi duoc cong +15 phut dung 1 lan.
+    rem_before = core.timekeeper.remaining_sec()
+    core.handle_command({"id": "cmd_dup_01", "cmd": "add_time", "minutes": 15})
+    core.handle_command({"id": "cmd_dup_01", "cmd": "add_time", "minutes": 15})
+    assert core.timekeeper.remaining_sec() == pytest.approx(rem_before + 900.0)
+
+    # 3. Gia mao POST /idle nhay coc tu 0s -> 9999s trong 1s bi kep xuong <= 6s.
+    assert core.report_idle(0.0) == pytest.approx(0.0)
+    mono[0] += 1.0
+    clamped = core.report_idle(9999.0)
+    assert clamped == pytest.approx(6.0)
+
+    # 4. Hang doi SQLite bi gioi han FIFO (khong vuot max_queue_size=10 chong tran o cung).
+    for idx in range(25):
+        store.enqueue_event(
+            {
+                "ts": "2026-11-16T01:00:00Z",
+                "device_id": "dev_01",
+                "child_id": "ch_01",
+                "type": "domain_query",
+                "subject": f"site{idx}.test",
+                "duration_sec": 0,
+                "policy_id": "pol_2",
+            }
+        )
+    assert store.count_queued_events() == 10
+
+    # 5. Chong brute-force auth va spam POST /request tren Local IPC (tra 429).
+    assert core.ipc_server is not None
+    core.ipc_server.start()
+    base_url = f"http://127.0.0.1:{core.ipc_server.bound_port}"
+    try:
+        # 10 yeu cau hop le thanh cong, yeu cau thu 11 bi 429 Too Many Requests.
+        for i in range(10):
+            code, _ = _http_json(
+                f"{base_url}/request",
+                method="POST",
+                headers={"X-OGK-Local-Token": "tok-sec-all-123"},
+                payload={"kind": "more_time", "subject": "", "note": f"Xin them gio lan {i}"},
+            )
+            assert code == 201
+        code_spam, _ = _http_json(
+            f"{base_url}/request",
+            method="POST",
+            headers={"X-OGK-Local-Token": "tok-sec-all-123"},
+            payload={"kind": "more_time", "subject": "", "note": "Spam lan 11"},
+        )
+        assert code_spam == 429
+
+        # 20 lan sai token -> lan 21 bi khoa tam 429.
+        for _ in range(20):
+            code_fail, _ = _http_json(f"{base_url}/status", headers={"X-OGK-Local-Token": "wrong"})
+            assert code_fail == 401
+        code_locked, _ = _http_json(
+            f"{base_url}/status", headers={"X-OGK-Local-Token": "tok-sec-all-123"}
+        )
+        assert code_locked == 429
+    finally:
+        core.stop()

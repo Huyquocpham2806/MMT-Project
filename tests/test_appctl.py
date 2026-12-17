@@ -270,3 +270,81 @@ def test_sanitize_and_invalid_policy_rejected() -> None:
                 }
             )
         )
+
+
+def test_spoofing_system_process_name_in_user_folder_is_blocked(tmp_path: Path) -> None:
+    """Chong vuot rao: doi ten game.exe thanh explorer.exe / svchost.exe / ogk-tray.exe van bi chan."""
+    game_bytes = b"MZ-blocked-game-binary-payload"
+    game_hash = hashlib.sha256(game_bytes).hexdigest()
+
+    fake_explorer = tmp_path / "explorer.exe"
+    fake_explorer.write_bytes(game_bytes)
+    fake_svchost = tmp_path / "svchost.exe"
+    fake_svchost.write_bytes(game_bytes)
+    fake_tray = tmp_path / "ogk-tray.exe"
+    fake_tray.write_bytes(game_bytes)
+
+    p_real_explorer = FakeProcess(pid=5001, name="explorer.exe", exe=r"C:\Windows\explorer.exe")
+    p_real_svchost = FakeProcess(
+        pid=5002, name="svchost.exe", exe=r"C:\Windows\System32\svchost.exe"
+    )
+    p_spoof_explorer = FakeProcess(pid=5003, name="explorer.exe", exe=str(fake_explorer))
+    p_spoof_svchost = FakeProcess(pid=5004, name="svchost.exe", exe=str(fake_svchost))
+    p_spoof_tray = FakeProcess(pid=5005, name="ogk-tray.exe", exe=str(fake_tray))
+
+    ctl = AppController(
+        device_id="dev_01",
+        policy=_make_policy(
+            app_rules={
+                "mode": "blocklist",
+                "items": [
+                    {
+                        "name": "game.exe",
+                        "sha256": game_hash,
+                        "reason": "Trò chơi giả mạo tiến trình hệ thống",
+                    }
+                ],
+            }
+        ),
+        process_iter_fn=lambda _attrs: [
+            p_real_explorer,
+            p_real_svchost,
+            p_spoof_explorer,
+            p_spoof_svchost,
+            p_spoof_tray,
+        ],
+        own_pids={0, 4},
+    )
+
+    res = ctl.scan_once()
+    # Tien trinh Windows that o C:\Windows tuyet doi khong bi dung vao.
+    assert not p_real_explorer.terminated
+    assert not p_real_svchost.terminated
+    # Ca 3 ban gia mao trong thu muc nguoi dung deu bi bat bang SHA-256 va ket thuc.
+    assert p_spoof_explorer.terminated
+    assert p_spoof_svchost.terminated
+    assert p_spoof_tray.terminated
+    assert len(res.blocked) == 3
+    assert all(item["matched_by"] == "sha256" for item in res.blocked)
+    # Chong path traversal gia mao thu muc System32.
+    assert not ctl.is_protected_process(
+        "explorer.exe",
+        pid=5006,
+        exe_path=r"C:\Windows\System32\..\..\Users\Child\Desktop\explorer.exe",
+    )
+
+
+def test_hash_cache_lru_cap_oversized_skip_and_trailing_dot_name(tmp_path: Path) -> None:
+    """Chong DoS tran RAM cache hash, bo qua tep qua lon va chuan hoa ten co dau cham cuoi."""
+    assert sanitize_app_name("Game.EXE...") == "game.exe"
+
+    cache = FileHashCache(max_entries=16, max_file_bytes=1024)
+    for idx in range(20):
+        f = tmp_path / f"app_{idx}.exe"
+        f.write_bytes(f"payload-{idx}".encode())
+        assert cache.get_sha256(f) is not None
+    assert len(cache._cache) == 16  # khong vuot nguong LRU
+
+    huge = tmp_path / "huge.exe"
+    huge.write_bytes(b"X" * 2048)
+    assert cache.get_sha256(huge) is None

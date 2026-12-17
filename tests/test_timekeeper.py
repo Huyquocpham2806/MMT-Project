@@ -336,3 +336,48 @@ def test_policy_validation_rejects_invalid_schedule_and_quota() -> None:
         )
     with pytest.raises(ValueError):
         TimePolicy.from_policy_dict(_make_policy_dict(schedule=[[1] * 10]))
+
+
+def test_slow_repeated_clock_rollbacks_and_cross_reboot_high_water_mark() -> None:
+    """Chong chinh lui gio nho nhieu lan (-45s x 3) va chong reboot + lui dong ho BIOS."""
+    clock = FakeClock(datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 60, "weekend": 120}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    # Lui dong ho tung buoc nho -45s (< nguong 60s moi tick) 3 lan lien tiep (= -135s).
+    tamper_events: list[dict] = []
+    for _ in range(3):
+        clock.advance(10)
+        clock.tamper_wall(-45)
+        tamper_events.extend(tk.tick().events)
+    assert tk.clock_tamper_detected is True
+    assert tk.used_sec_today == 30
+    assert any(ev["subject"] == "clock_tamper" for ev in tamper_events)
+    _assert_valid_events(tamper_events)
+
+    # Gia lap dung duoc 50 phut roi khoi dong lai may + lui dong ho Windows ve hom qua (-86400s).
+    clock.advance(2970)
+    tk.tick()
+    assert tk.used_sec_today == 3000
+    saved = tk.export_state()
+
+    reboot_clock = FakeClock(datetime(2026, 11, 15, 1, 0, 0, tzinfo=UTC))  # lui 1 ngay!
+    tk_after_reboot = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 60, "weekend": 120}),
+        monotonic_fn=lambda: reboot_clock.mono,
+        wall_clock_fn=lambda: reboot_clock.wall,
+        local_tz=VN_TZ,
+    )
+    rollback_ev = tk_after_reboot.restore_state(saved)
+    assert rollback_ev is not None
+    assert rollback_ev["subject"] == "clock_tamper"
+    assert tk_after_reboot.clock_tamper_detected is True
+    assert tk_after_reboot.used_sec_today == 3000  # Khong he bi reset ve 0!
+    assert tk_after_reboot.remaining_sec() == pytest.approx(600.0)
+    _assert_valid_events([rollback_ev])

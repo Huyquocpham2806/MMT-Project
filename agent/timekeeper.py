@@ -196,6 +196,7 @@ class Timekeeper:
         self._manual_unlock_override: bool = False
         self._lock_event_emitted: bool = False
         self._clock_tamper_detected: bool = False
+        self._last_tamper_event_mono: float | None = None
         self._last_block: dict[str, str] | None = None
 
     # ------------------------------------------------------------------
@@ -302,8 +303,13 @@ class Timekeeper:
         delta_wall = (now_wall - self._last_wall).total_seconds()
         jump_sec = delta_wall - delta_mono
 
+        # Kiem tra ca buoc nhay dot ngot lan do lech tich luy (chong chinh lui nho nhieu lan).
+        trusted_utc = self._trusted_utc_now(now_mono)
+        cumulative_drift_sec = (now_wall - trusted_utc).total_seconds()
+
         if abs(jump_sec) > self.clock_tamper_threshold_sec:
             self._clock_tamper_detected = True
+            self._last_tamper_event_mono = now_mono
             direction = "backward" if jump_sec < 0 else "forward"
             LOGGER.warning(
                 "[L3][agent ] Clock tampering detected (%s %.1fs); ignoring OS clock jump",
@@ -316,7 +322,90 @@ class Timekeeper:
                 duration_sec=round(abs(jump_sec)),
                 now_mono=now_mono,
             )
+
+        if abs(cumulative_drift_sec) > self.clock_tamper_threshold_sec and (
+            self._last_tamper_event_mono is None
+            or (now_mono - self._last_tamper_event_mono) >= 60.0
+        ):
+            self._clock_tamper_detected = True
+            self._last_tamper_event_mono = now_mono
+            direction = "backward" if cumulative_drift_sec < 0 else "forward"
+            LOGGER.warning(
+                "[L3][agent ] Cumulative OS clock drift detected (%s %.1fs); keeping trusted clock",
+                direction,
+                abs(cumulative_drift_sec),
+            )
+            return self._make_event(
+                event_type="quota_warning",
+                subject="clock_tamper",
+                duration_sec=round(abs(cumulative_drift_sec)),
+                now_mono=now_mono,
+            )
         return None
+
+    def export_state(self) -> dict[str, Any]:
+        """Xuat trang thai dem gio trong ngay va moc UTC tin cay cao nhat de luu xuong SQLite.
+
+        Ly do bao mat: Ngan chan viec tre khoi dong lai may tinh (hoac lui dong ho BIOS/Windows
+        khi mat mang) de dat lai ``used_sec_today`` ve 0.
+        """
+        now_mono = self._monotonic_fn()
+        trusted_utc = self._trusted_utc_now(now_mono)
+        return {
+            "local_date": self._current_local_date.isoformat(),
+            "used_sec_today": round(self._used_sec_today, 3),
+            "bonus_sec_today": round(self._bonus_sec_today, 3),
+            "last_trusted_utc": _format_utc_iso(trusted_utc),
+        }
+
+    def restore_state(self, saved: dict[str, Any]) -> dict[str, Any] | None:
+        """Khoi phuc trang thai da luu sau khi khoi dong lai Service va chong lui dong ho BIOS.
+
+        Neu dong ho Windows hien tai nho hon ``last_trusted_utc`` qua nguong, giu nguyen moc
+        thoi gian tin cay cao nhat (high-water mark) va phat su kien ``clock_tamper``.
+        """
+        if not isinstance(saved, dict):
+            return None
+        now_mono = self._monotonic_fn()
+        tamper_event: dict[str, Any] | None = None
+
+        saved_utc_raw = saved.get("last_trusted_utc")
+        if isinstance(saved_utc_raw, str) and saved_utc_raw.strip():
+            saved_utc = _parse_utc_iso(saved_utc_raw)
+            current_anchor = self._trusted_utc_now(now_mono)
+            rollback_sec = (saved_utc - current_anchor).total_seconds()
+            if rollback_sec > self.clock_tamper_threshold_sec:
+                self._anchor_utc = saved_utc
+                self._anchor_mono = now_mono
+                self._clock_tamper_detected = True
+                self._last_tamper_event_mono = now_mono
+                LOGGER.warning(
+                    "[L3][agent ] Offline/reboot clock rollback detected (%.1fs); clamped to high-water mark",
+                    rollback_sec,
+                )
+                tamper_event = self._make_event(
+                    event_type="quota_warning",
+                    subject="clock_tamper",
+                    duration_sec=round(rollback_sec),
+                    now_mono=now_mono,
+                )
+
+        local_now = self._trusted_local_now(now_mono)
+        self._current_local_date = local_now.date()
+
+        saved_date = str(saved.get("local_date") or "").strip()
+        if saved_date == self._current_local_date.isoformat():
+            self._used_sec_today = max(0.0, float(saved.get("used_sec_today", 0.0)))
+            self._bonus_sec_today = max(0.0, float(saved.get("bonus_sec_today", 0.0)))
+            rem = self.remaining_sec(now_mono)
+            self._warned_thresholds = {w for w in self.policy.warnings_min if rem <= w * 60.0}
+            LOGGER.info(
+                "[L3][agent ] Restored daily screen-time state for %s (used=%ds, bonus=%ds)",
+                saved_date,
+                round(self._used_sec_today),
+                round(self._bonus_sec_today),
+            )
+        return tamper_event
 
     # ------------------------------------------------------------------
     # API cong khai de Service / Sync / IPC goi

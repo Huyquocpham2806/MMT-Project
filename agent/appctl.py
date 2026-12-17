@@ -20,6 +20,7 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -34,48 +35,97 @@ LOGGER = logging.getLogger(__name__)
 
 AppMode = Literal["blocklist", "allowlist"]
 
-# Danh sach tien trinh he thong Windows, bao mat, tro nang (NT6) va OGK.
-# Tuyet doi KHONG duoc ket thuc de tranh treo OS hoac vo hieu hoa truy cap khan cap.
-PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset(
+# Tien trinh nhan/gia lap cua Windows khong co duong dan .exe thong thuong.
+KERNEL_PROCESS_NAMES: frozenset[str] = frozenset(
     {
         "system",
         "system idle process",
         "registry",
         "memory compression",
         "secure system",
-        "smss.exe",
-        "csrss.exe",
-        "wininit.exe",
-        "services.exe",
-        "lsass.exe",
-        "lsaiso.exe",
-        "svchost.exe",
-        "winlogon.exe",
-        "logonui.exe",
-        "dwm.exe",
-        "explorer.exe",
-        "fontdrvhost.exe",
-        "sihost.exe",
-        "taskhostw.exe",
-        "runtimebroker.exe",
-        "ctfmon.exe",
-        "conhost.exe",
-        "spoolsv.exe",
-        "searchindexer.exe",
-        "audiodg.exe",
-        "wudfhost.exe",
-        "msmpeng.exe",
-        "nissrv.exe",
-        "securityhealthservice.exe",
-        "securityhealthsystray.exe",
-        "narrator.exe",
-        "osk.exe",
-        "magnify.exe",
-        "utilman.exe",
-        "ogk-agent.exe",
-        "ogk-tray.exe",
     }
 )
+
+# Tien trinh OGK chi duoc bao ve khi chay tu thu muc cai dat tin cay hoac dung PID.
+OGK_PROCESS_NAMES: frozenset[str] = frozenset({"ogk-agent.exe", "ogk-tray.exe"})
+
+# Danh sach tien trinh he thong Windows, bao mat, tro nang (NT6) va OGK.
+# Ly do bao mat: Chi bao ve cac tien trinh nay khi chung that su nam trong thu muc
+# he thong Windows chi Admin/SYSTEM moi ghi duoc (chong gia mao doi ten game.exe
+# thanh explorer.exe / svchost.exe trong thu muc nguoi dung).
+PROTECTED_PROCESS_NAMES: frozenset[str] = (
+    KERNEL_PROCESS_NAMES
+    | OGK_PROCESS_NAMES
+    | frozenset(
+        {
+            "smss.exe",
+            "csrss.exe",
+            "wininit.exe",
+            "services.exe",
+            "lsass.exe",
+            "lsaiso.exe",
+            "svchost.exe",
+            "winlogon.exe",
+            "logonui.exe",
+            "dwm.exe",
+            "explorer.exe",
+            "fontdrvhost.exe",
+            "sihost.exe",
+            "taskhostw.exe",
+            "runtimebroker.exe",
+            "ctfmon.exe",
+            "conhost.exe",
+            "spoolsv.exe",
+            "searchindexer.exe",
+            "audiodg.exe",
+            "wudfhost.exe",
+            "msmpeng.exe",
+            "nissrv.exe",
+            "securityhealthservice.exe",
+            "securityhealthsystray.exe",
+            "narrator.exe",
+            "osk.exe",
+            "magnify.exe",
+            "utilman.exe",
+        }
+    )
+)
+
+
+def _build_trusted_system_dirs() -> tuple[str, ...]:
+    """Cac thu muc he thong Windows chi SYSTEM/Administrators moi co quyen ghi."""
+    win_root = os.environ.get("SystemRoot", r"C:\Windows")
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    prog_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+    raw_dirs = (
+        win_root,
+        os.path.join(win_root, "System32"),
+        os.path.join(win_root, "SysWOW64"),
+        os.path.join(win_root, "WinSxS"),
+        os.path.join(win_root, "SystemApps"),
+        os.path.join(prog_files, "Windows Defender"),
+        os.path.join(prog_data, "Microsoft", "Windows Defender"),
+    )
+    return tuple(os.path.normcase(os.path.normpath(d)) for d in raw_dirs)
+
+
+def _is_in_trusted_system_location(app_name: str, exe_path: str | Path) -> bool:
+    """Kiem tra duong dan .exe (da giai ma symlink va '..') co thuoc Windows he thong khong."""
+    try:
+        resolved = str(Path(exe_path).resolve(strict=False))
+    except OSError:
+        resolved = str(exe_path)
+    norm_exe = os.path.normcase(os.path.normpath(resolved))
+    parent_dir = os.path.dirname(norm_exe)
+    win_root = os.path.normcase(os.path.normpath(os.environ.get("SystemRoot", r"C:\Windows")))
+    if app_name == "explorer.exe" and parent_dir == win_root:
+        return True
+    trusted_subtrees = _build_trusted_system_dirs()[1:]  # System32, SysWOW64, WinSxS, Defender...
+    for prefix in trusted_subtrees:
+        if parent_dir == prefix or parent_dir.startswith(prefix + os.sep):
+            return True
+    return False
+
 
 _FORBIDDEN_SUBJECT_TOKENS = ("http://", "https://", "/", "\\", "?", "&")
 
@@ -88,11 +138,11 @@ def _format_utc_iso(dt_utc: datetime) -> str:
 def sanitize_app_name(raw_name: str) -> str:
     """Chuan hoa ten ung dung ve dung ten tep thuc thi (NT2 - toi thieu du lieu).
 
-    Chi giu lai ten tep (vi du ``chrome.exe``), loai bo duong dan va ky tu URL
-    de dam bao truong ``subject`` khong bao gio lo duong dan hoac tham so dong lenh.
+    Chi giu lai ten tep (vi du ``chrome.exe``), bo dau cham/khoang trang cuoi (Windows
+    tu bo dau cham cuoi ten tep) va loai bo duong dan/ky tu URL de chong ne ten va ro du lieu.
     """
     cleaned = raw_name.strip().replace("\\", "/")
-    basename = cleaned.rsplit("/", maxsplit=1)[-1].strip().lower()
+    basename = cleaned.rsplit("/", maxsplit=1)[-1].strip().rstrip(".").lower()
     if not basename or any(tok in basename for tok in _FORBIDDEN_SUBJECT_TOKENS):
         return ""
     return basename[:128]
@@ -109,18 +159,26 @@ def _normalize_sha256(value: str) -> str:
 
 
 class FileHashCache:
-    """Bo dem ma bam SHA-256 theo khoa ``(duong_dan, mtime_ns, kich_thuoc)``.
+    """Bo dem ma bam SHA-256 gioi han LRU theo khoa ``(duong_dan, mtime_ns, kich_thuoc)``.
 
-    Ly do bao mat & hieu nang:
+    Ly do bao mat & chong DoS:
     - Bam SHA-256 tep ``.exe`` giup nhan dien chinh xac ung dung du tre doi ten tep.
-    - Cache theo ``(path, mtime_ns, size)`` tranh doc lai o dia o moi chu ky quet 2s,
-      dong thoi tu dong tinh lai ngay khi tep bi chinh sua hoac ghi de.
+    - Gioi han ``max_entries`` (LRU) tranh tran RAM khi sinh hang nghin tep tam (CWE-770).
+    - Gioi han ``max_file_bytes`` (mac dinh 256 MiB) tranh treo vong quet voi tep khong lo.
     """
 
-    def __init__(self, chunk_size: int = 65536) -> None:
+    def __init__(
+        self,
+        chunk_size: int = 65536,
+        *,
+        max_entries: int = 2048,
+        max_file_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
         self._chunk_size = chunk_size
+        self._max_entries = max(16, max_entries)
+        self._max_file_bytes = max(1024, max_file_bytes)
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, int, int], str] = {}
+        self._cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
         self.hits: int = 0
         self.misses: int = 0
 
@@ -133,11 +191,19 @@ class FileHashCache:
             st = path.stat()
         except OSError:
             return None
+        if st.st_size > self._max_file_bytes:
+            LOGGER.warning(
+                "[L3][agent ] Skipping SHA-256 for oversized binary (%d bytes): %s",
+                st.st_size,
+                path.name,
+            )
+            return None
 
         key = (os.path.normcase(str(path)), st.st_mtime_ns, st.st_size)
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None:
+                self._cache.move_to_end(key)
                 self.hits += 1
                 return cached
 
@@ -152,6 +218,9 @@ class FileHashCache:
         result = digest.hexdigest().lower()
         with self._lock:
             self._cache[key] = result
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._max_entries:
+                self._cache.popitem(last=False)
             self.misses += 1
         return result
 
@@ -290,12 +359,44 @@ class AppController:
         with self._lock:
             self._last_block = None
 
-    def is_protected_process(self, name: str, pid: int | None = None) -> bool:
-        """Kiem tra tien trinh co thuoc danh sach bao ve bat kha xam pham hay khong."""
+    def is_protected_process(
+        self,
+        name: str,
+        pid: int | None = None,
+        exe_path: str | Path | None = None,
+    ) -> bool:
+        """Kiem tra tien trinh co thuoc danh sach bao ve bat kha xam pham hay khong.
+
+        Ly do bao mat: Chong ky thuat vuot rao doi ten tep (vi du doi ``game.exe`` thanh
+        ``explorer.exe``, ``svchost.exe`` hoac ``ogk-tray.exe`` trong thu muc nguoi dung).
+        Neu doc duoc ``exe_path`` va tep KHONG nam trong thu muc he thong Windows/OGK tin cay
+        thi KHONG duoc mien chan, de bo kiem tra SHA-256/allowlist tiep tuc xu ly.
+        """
         if pid is not None and pid in self._own_pids:
             return True
         normalized = sanitize_app_name(name)
-        return not normalized or normalized in PROTECTED_PROCESS_NAMES
+        if not normalized:
+            return True
+        if normalized in KERNEL_PROCESS_NAMES:
+            return True
+        if normalized not in PROTECTED_PROCESS_NAMES:
+            return False
+        # Neu khong doc duoc exe_path (AccessDenied voi tien trinh SYSTEM/PPL that), bao ve an toan.
+        if not exe_path:
+            return True
+        if normalized in OGK_PROCESS_NAMES:
+            ogk_root = os.path.normcase(os.path.normpath(str(Path(__file__).resolve().parents[1])))
+            prog_ogk = os.path.normcase(
+                os.path.normpath(
+                    os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "OGK")
+                )
+            )
+            parent_dir = os.path.dirname(os.path.normcase(os.path.normpath(str(exe_path))))
+            return any(
+                parent_dir == root or parent_dir.startswith(root + os.sep)
+                for root in (ogk_root, prog_ogk)
+            )
+        return _is_in_trusted_system_location(normalized, exe_path)
 
     def _make_event(
         self,
@@ -331,7 +432,7 @@ class AppController:
         ``"" | "name" | "sha256" | "allowlist"``.
         """
         app_name = sanitize_app_name(name)
-        if self.is_protected_process(app_name, pid=pid):
+        if self.is_protected_process(app_name, pid=pid, exe_path=exe_path):
             return False, "", ""
 
         with self._lock:
@@ -438,7 +539,7 @@ class AppController:
                 continue
 
             app_name = sanitize_app_name(raw_name)
-            if self.is_protected_process(app_name, pid=pid):
+            if self.is_protected_process(app_name, pid=pid, exe_path=exe_path):
                 continue
 
             is_blocked, reason, matched_by = self.evaluate_process(app_name, exe_path, pid=pid)
