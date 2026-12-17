@@ -1,0 +1,338 @@
+"""Unit tests cho agent/timekeeper.py (Khoi A - Duong, Luong L2/L3/L5/M6)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
+
+from agent.timekeeper import VALID_EVENT_TYPES, Timekeeper, TimePolicy
+
+VN_TZ = timezone(timedelta(hours=7))
+EVENT_KEYS = {
+    "ts",
+    "device_id",
+    "child_id",
+    "type",
+    "subject",
+    "duration_sec",
+    "policy_id",
+}
+
+
+class FakeClock:
+    """Dong ho gia lap cho phep dieu khien rieng monotonic va wall_clock."""
+
+    def __init__(self, start_utc: datetime) -> None:
+        self.mono = 1000.0
+        self.wall = start_utc.astimezone(UTC)
+
+    def advance(self, seconds: float) -> None:
+        """Tua ca hai dong ho tien len binh thuong."""
+        self.mono += seconds
+        self.wall += timedelta(seconds=seconds)
+
+    def tamper_wall(self, delta_seconds: float) -> None:
+        """Gia lap tre chinh dong ho Windows lui hoac tien."""
+        self.wall += timedelta(seconds=delta_seconds)
+
+
+def _assert_valid_events(events: list[dict]) -> None:
+    """Kiem tra moi event tuan thu dung schema 7 truong trong AGENTS.md."""
+    for ev in events:
+        assert set(ev.keys()) == EVENT_KEYS
+        assert ev["type"] in VALID_EVENT_TYPES
+        assert ev["ts"].endswith("Z")
+        assert isinstance(ev["duration_sec"], int) and ev["duration_sec"] >= 0
+        for forbidden in ("http://", "https://", "/", "?", "&"):
+            assert forbidden not in ev["subject"].lower()
+
+
+def _make_policy_dict(**overrides: object) -> dict:
+    """Tao Policy JSON dung chuan CONTRACT.md v1.0."""
+    base: dict = {
+        "policy_id": "pol_01",
+        "policy_version": 1,
+        "child_id": "ch_01",
+        "age_group": "6-11",
+        "set_by": "Mẹ",
+        "daily_quota_min": {"weekday": 3, "weekend": 120},
+        "schedule": [[1 if 14 <= slot < 42 else 0 for slot in range(48)] for _ in range(7)],
+        "warnings_min": [10, 5, 1],
+        "grace_sec": 60,
+        "offline": {"mode": "fail_open_limited", "after_days": 3},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_quota_3_min_grace_60s_and_lock() -> None:
+    """Tieu chi F1: dat quota 3 phut -> an han 60s -> khoa dung han."""
+    # Thu 2 08:00 gio VN (= 01:00 UTC) -> nam trong khung cho phep 07:00-21:00.
+    clock = FakeClock(datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 3, "weekend": 5}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    # Dung 2 phut (120s) -> con 1 phut -> phat canh bao.
+    clock.advance(120)
+    r1 = tk.tick()
+    assert r1.state == "active"
+    assert r1.remaining_sec == pytest.approx(60.0)
+    assert not r1.should_lock_now
+    assert any(ev["type"] == "quota_warning" and ev["subject"] == "quota_1m" for ev in r1.events)
+    _assert_valid_events(r1.events)
+
+    # Dung them 60s (du 3 phut) -> bat dau 60s an han, CHUA khoa ngay.
+    clock.advance(60)
+    r2 = tk.tick()
+    assert r2.state == "grace"
+    assert r2.remaining_sec == 0.0
+    assert not r2.should_lock_now
+    assert r2.last_block is not None
+    assert r2.last_block["set_by"] == "Mẹ"
+    assert any(ev["subject"] == "grace_period" for ev in r2.events)
+    _assert_valid_events(r2.events)
+
+    # Sau 30s an han van o trang thai grace.
+    clock.advance(30)
+    r3 = tk.tick()
+    assert r3.state == "grace"
+    assert not r3.should_lock_now
+
+    # Sau them 30s (du 60s an han) -> khoa may va ghi event locked.
+    clock.advance(30)
+    r4 = tk.tick()
+    assert r4.state == "locked"
+    assert r4.should_lock_now
+    assert any(ev["type"] == "locked" and ev["subject"] == "quota_exhausted" for ev in r4.events)
+    _assert_valid_events(r4.events)
+
+    status = tk.get_status()
+    assert status["remaining_min"] == 0.0
+    assert status["state"] == "locked"
+    assert status["last_block"] is not None
+    assert all(status["last_block"][k] for k in ("subject", "reason", "set_by"))
+
+
+def test_schedule_7x48_blocks_outside_allowed_hours() -> None:
+    """Tieu chi F1: ngoai khung gio 7x48 phai khoa ngay (<= 5 giay)."""
+    # Thu 2 21:05 gio VN (= 14:05 UTC) -> o 42 (21:00-21:30) co gia tri 0.
+    clock = FakeClock(datetime(2026, 11, 16, 14, 5, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 90, "weekend": 120}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    clock.advance(1)
+    res = tk.tick()
+    assert res.state == "locked"
+    assert res.should_lock_now
+    assert res.remaining_sec == 0.0
+    assert any(ev["type"] == "locked" and ev["subject"] == "outside_schedule" for ev in res.events)
+    _assert_valid_events(res.events)
+
+    status = tk.get_status()
+    assert status["remaining_min"] == 0.0
+    assert status["last_block"]["set_by"] == "Mẹ"
+
+
+def test_real_usage_excludes_idle_and_screen_lock_with_high_accuracy() -> None:
+    """Tieu chi F1: khong tinh luc khoa man hinh / idle >= 5p; sai so <= 30s/gio."""
+    clock = FakeClock(datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 90, "weekend": 120}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    # 30 phut su dung thuc (1800 giay).
+    for _ in range(1800):
+        clock.advance(1)
+        tk.tick(idle_sec=0, screen_locked=False)
+    assert tk.used_sec_today == 1800
+
+    # 10 phut idle (>= 300s) -> khong cong them gio.
+    clock.advance(600)
+    r_idle = tk.tick(idle_sec=300, screen_locked=False)
+    assert r_idle.state == "idle"
+    assert tk.used_sec_today == 1800
+
+    # 10 phut man hinh khoa -> khong cong them gio.
+    clock.advance(600)
+    r_lock = tk.tick(idle_sec=0, screen_locked=True)
+    assert r_lock.state == "idle"
+    assert tk.used_sec_today == 1800
+
+    # 30 phut su dung thuc tiep theo -> tong dung 3600 giay (sai so 0s <= 30s/gio).
+    for _ in range(1800):
+        clock.advance(1)
+        tk.tick(idle_sec=0, screen_locked=False)
+    assert abs(tk.used_sec_today - 3600) <= 30
+
+
+def test_clock_tampering_back_3_hours_does_not_extend_quota() -> None:
+    """Tieu chi F1 & M6: lui dong ho Windows 3 gio -> quota khong tang, ghi su kien."""
+    clock = FakeClock(datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 3, "weekend": 5}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    clock.advance(120)
+    tk.tick()
+    assert tk.used_sec_today == 120
+
+    # Tre lui dong ho Windows ve 3 tieng truoc (-10800s) trong khi monotonic tang 10s.
+    clock.advance(10)
+    clock.tamper_wall(-10800)
+    res = tk.tick()
+
+    assert res.clock_tamper_detected
+    assert tk.used_sec_today == 130  # Khong he bi giam hoac reset!
+    assert res.remaining_sec == pytest.approx(50.0)
+    assert any(
+        ev["type"] == "quota_warning" and ev["subject"] == "clock_tamper" for ev in res.events
+    )
+    _assert_valid_events(res.events)
+
+    # Dung not 50s -> van vao grace dung han du dong ho Windows bi lui 3 gio.
+    clock.advance(50)
+    res_end = tk.tick()
+    assert res_end.state == "grace"
+    assert res_end.remaining_sec == 0.0
+
+
+def test_warnings_10_5_1_fire_once_each_and_server_time_sync() -> None:
+    """Kiem tra du 3 moc canh bao 10/5/1 phut (khong lap) va dong bo server_ts (M6)."""
+    clock = FakeClock(datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 15, "weekend": 20}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    # Sau 5 phut -> con 10 phut -> canh bao 10m.
+    clock.advance(300)
+    r10 = tk.tick()
+    assert [ev["subject"] for ev in r10.events] == ["quota_10m"]
+
+    # Tick tiep 1 giay -> khong lap lai canh bao 10m.
+    clock.advance(1)
+    assert tk.tick().events == []
+
+    # Sau them 299s -> con 5 phut -> canh bao 5m.
+    clock.advance(299)
+    r5 = tk.tick()
+    assert [ev["subject"] for ev in r5.events] == ["quota_5m"]
+
+    # Sau them 240s -> con 1 phut -> canh bao 1m.
+    clock.advance(240)
+    r1 = tk.tick()
+    assert [ev["subject"] for ev in r1.events] == ["quota_1m"]
+
+    # Gia lap dong ho Windows lech 5 phut so voi server_ts -> sync_server_time bao canh bao.
+    clock.tamper_wall(300)
+    skew_ev = tk.sync_server_time(clock.wall - timedelta(seconds=300))
+    assert skew_ev is not None
+    assert skew_ev["subject"] == "clock_skew"
+    _assert_valid_events([skew_ev])
+
+
+def test_urgent_commands_and_hot_policy_update() -> None:
+    """Luong L2 & L5: lenh khan lock / add_time / unlock va cap nhat nong policy."""
+    clock = FakeClock(datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 3, "weekend": 5}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    # 1. Phu huynh bam Khoa ngay.
+    lock_events = tk.apply_command("lock", set_by="Bố")
+    _assert_valid_events(lock_events)
+    clock.advance(1)
+    r_locked = tk.tick()
+    assert r_locked.state == "locked"
+    assert r_locked.should_lock_now
+    assert r_locked.last_block is not None and r_locked.last_block["set_by"] == "Bố"
+
+    # 2. Sau 60s bi khoa, phu huynh bam +15 phut -> mo khoa va khong tinh 60s luc bi khoa.
+    clock.advance(60)
+    add_events = tk.apply_command("add_time", minutes=15, set_by="Mẹ")
+    _assert_valid_events(add_events)
+    clock.advance(10)
+    r_after = tk.tick()
+    assert r_after.state == "active"
+    assert not r_after.should_lock_now
+    assert tk.used_sec_today == 10
+    assert r_after.remaining_sec == pytest.approx((3 + 15) * 60 - 10)
+
+    # 3. Cap nhat nong policy len v2 (quota 30 phut) ma khong mat used_sec_today.
+    tk.update_policy(
+        _make_policy_dict(policy_version=2, daily_quota_min={"weekday": 30, "weekend": 60})
+    )
+    assert tk.policy.policy_version == 2
+    assert tk.remaining_sec() == pytest.approx((30 + 15) * 60 - 10)
+
+
+def test_weekend_quota_day_rollover_and_offline_modes() -> None:
+    """Kiem tra quota cuoi tuan, reset ngay moi, va che do offline sau 3 ngay."""
+    # Thu 7 08:00 gio VN (= 01:00 UTC) -> cuoi tuan dung weekend quota (120 phut).
+    clock = FakeClock(datetime(2026, 11, 21, 1, 0, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(
+            daily_quota_min={"weekday": 60, "weekend": 120},
+            offline={"mode": "fail_open_limited", "after_days": 3},
+        ),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+    assert tk.remaining_sec() == pytest.approx(120 * 60)
+
+    # Mat mang 4 ngay (> 3 ngay) voi fail_open_limited -> khong khoa cung oan khi het gio.
+    clock.advance(4 * 86400)
+    tk.tick(screen_locked=True)  # sang ngay moi, reset dem
+    clock.advance(61 * 60)  # dung vuot 60p ngay thuong
+    res_open = tk.tick()
+    assert not res_open.should_lock_now
+    assert res_open.remaining_sec == 0.0
+
+    # Voi fail_closed -> mat mang > 3 ngay bi khoa ngay.
+    tk.update_policy(
+        _make_policy_dict(
+            policy_version=3,
+            offline={"mode": "fail_closed", "after_days": 3},
+        )
+    )
+    res_closed = tk.tick()
+    assert res_closed.state == "locked"
+    assert res_closed.should_lock_now
+
+
+def test_policy_validation_rejects_invalid_schedule_and_quota() -> None:
+    """Bao dam TimePolicy tu choi policy sai cau truc."""
+    with pytest.raises(ValueError):
+        TimePolicy.from_policy_dict(
+            _make_policy_dict(daily_quota_min={"weekday": 0, "weekend": 60})
+        )
+    with pytest.raises(ValueError):
+        TimePolicy.from_policy_dict(_make_policy_dict(schedule=[[1] * 10]))

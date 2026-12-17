@@ -1,0 +1,707 @@
+"""DNS Proxy cuc bo (`127.0.0.1:53`) loc website & ep SafeSearch cho OGK-Agent.
+
+Module nay thuoc phan viec cua Duong (Khoi A - Luong L1, L2, L3, L4, M1-M3).
+Nhiem vu chinh:
+1. Lang nghe truy van DNS UDP tai ``127.0.0.1:53`` (hoac cong tuy chon nhu ``5353``).
+2. Ap dung quy tac loc theo dung thu tu uu tien:
+   ``Mien chan (Exempt - NT6) > Cho phep (Allowed) > Chan rieng (Blocked)
+   > Chan DoH/Canary > Nhom danh muc (6 nhom tu data/categories.csv)``.
+3. Ho tro chan ten mien goc va toan bo ten mien con (subdomain) bang ``NXDOMAIN``.
+4. Cuong che SafeSearch (``forcesafesearch.google.com``, ``strict.bing.com``,
+   ``safe.duckduckgo.com``) kiem chung duoc bang ``nslookup`` va trinh duyet.
+5. Phat sinh su kien chuan 7 truong voi ``subject`` chi la ten mien cap 2 (NT2)
+   va thong diep giai thich ly do + nguoi dat luat cho Tray UI (NT4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import logging
+import socket
+import socketserver
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, Self
+
+from dnslib import CNAME, QTYPE, RCODE, RR, DNSRecord
+
+from agent.timekeeper import VALID_EVENT_TYPES
+
+LOGGER = logging.getLogger(__name__)
+
+# Danh sach mien chan vinh vien (NT6): cong truong hoc, tong dai 111, bao ve tre em.
+# Tuyet doi khong the bi ghi de boi danh sach chan hay danh muc trong Policy.
+PERMANENT_EXEMPT_DOMAINS: frozenset[str] = frozenset(
+    {
+        "111.gov.vn",
+        "tongdai111.vn",
+        "bvtreem.gov.vn",
+        "school.example.edu.vn",
+        "moet.gov.vn",
+    }
+)
+
+# Danh sach diem cuoi DNS-over-HTTPS (DoH) pho bien va ten mien canary (M3 / F2).
+# Tra NXDOMAIN cho ``use-application-dns.net`` la tin hieu chuan Mozilla de tat DoH.
+DOH_BLOCK_DOMAINS: frozenset[str] = frozenset(
+    {
+        "use-application-dns.net",
+        "mask.icloud.com",
+        "mask-h2.icloud.com",
+        "dns.google",
+        "dns.google.com",
+        "dns64.dns.google",
+        "cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "one.one.one.one",
+        "family.cloudflare-dns.com",
+        "security.cloudflare-dns.com",
+        "dns.quad9.net",
+        "dns9.quad9.net",
+        "dns10.quad9.net",
+        "dns11.quad9.net",
+        "doh.opendns.com",
+        "dns.opendns.com",
+        "doh.familyshield.opendns.com",
+        "dns.adguard.com",
+        "dns.adguard-dns.com",
+        "dns.nextdns.io",
+        "doh.cleanbrowsing.org",
+        "doh.dns.sb",
+    }
+)
+
+# Anh xa DNS cuong che SafeSearch cho cac cong cu tim kiem pho bien (F2).
+SAFESEARCH_TARGETS: dict[str, str] = {
+    "google.com": "forcesafesearch.google.com",
+    "www.google.com": "forcesafesearch.google.com",
+    "google.com.vn": "forcesafesearch.google.com",
+    "www.google.com.vn": "forcesafesearch.google.com",
+    "bing.com": "strict.bing.com",
+    "www.bing.com": "strict.bing.com",
+    "duckduckgo.com": "safe.duckduckgo.com",
+    "www.duckduckgo.com": "safe.duckduckgo.com",
+}
+
+CATEGORY_LABELS_VI: dict[str, str] = {
+    "education": "Giáo dục",
+    "entertainment": "Giải trí",
+    "social": "Mạng xã hội",
+    "games": "Trò chơi",
+    "inappropriate": "Không phù hợp lứa tuổi",
+    "unclassified": "Chưa phân loại",
+    "doh": "DNS-over-HTTPS",
+}
+
+# Hau to cong cong 2 cap pho bien de cat dung ten mien cap 2 (NT2).
+_TWO_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "edu.vn",
+        "gov.vn",
+        "com.vn",
+        "net.vn",
+        "org.vn",
+        "ac.vn",
+        "info.vn",
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "com.au",
+        "edu.au",
+        "gov.au",
+        "co.jp",
+    }
+)
+
+_FORBIDDEN_URL_TOKENS = ("http://", "https://", "/", "\\", "?", "&")
+
+DecisionAction = Literal["allow", "block", "safesearch"]
+UpstreamForwardFn = Callable[[bytes], bytes]
+
+
+def _format_utc_iso(dt_utc: datetime) -> str:
+    """Chuan hoa thoi gian ve chuoi UTC ISO-8601."""
+    return dt_utc.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def normalize_domain(raw: str) -> str:
+    """Chuan hoa ten mien ve chu thuong, bo dau cham cuoi va loai bo gia tri chua URL."""
+    cleaned = raw.strip().lower().rstrip(".")
+    if not cleaned or len(cleaned) > 253:
+        return ""
+    if any(tok in cleaned for tok in _FORBIDDEN_URL_TOKENS):
+        return ""
+    return cleaned
+
+
+def extract_second_level_domain(domain: str) -> str:
+    """Rut gon ten mien ve ten mien cap 2 theo nguyen tac toi thieu du lieu (NT2).
+
+    Vi du:
+    - ``sub.example.com`` -> ``example.com``
+    - ``uet.vnu.edu.vn`` -> ``vnu.edu.vn``
+    - ``111.gov.vn`` -> ``111.gov.vn``
+    """
+    normalized = normalize_domain(domain)
+    if not normalized:
+        return ""
+    parts = [p for p in normalized.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    tail_two = f"{parts[-2]}.{parts[-1]}"
+    if tail_two in _TWO_PART_PUBLIC_SUFFIXES:
+        return ".".join(parts[-3:])
+    return tail_two
+
+
+def _iter_domain_suffixes(domain: str) -> list[str]:
+    """Sinh danh sach ten mien va cac ten mien cha (de khop ca domain + subdomain)."""
+    parts = domain.split(".")
+    return [".".join(parts[idx:]) for idx in range(len(parts))]
+
+
+def matches_domain_set(domain: str, domain_set: frozenset[str]) -> str | None:
+    """Kiem tra ``domain`` co khop chinh xac hoac la subdomain cua tap ``domain_set`` khong."""
+    if not domain or not domain_set:
+        return None
+    for candidate in _iter_domain_suffixes(domain):
+        if candidate in domain_set:
+            return candidate
+    return None
+
+
+def lookup_domain_category(
+    domain: str, category_map: dict[str, str]
+) -> tuple[str | None, str | None]:
+    """Tra cuu danh muc cua ten mien (hoac ten mien cha) trong bang ``categories.csv``."""
+    if not domain or not category_map:
+        return None, None
+    for candidate in _iter_domain_suffixes(domain):
+        cat = category_map.get(candidate)
+        if cat is not None:
+            return candidate, cat
+    return None, None
+
+
+def load_categories_csv(csv_path: str | Path) -> dict[str, str]:
+    """Nap tep CSV phan loai ten mien (cot ``domain,category`` nhu ``data/categories.csv``)."""
+    path = Path(csv_path)
+    mapping: dict[str, str] = {}
+    if not path.exists():
+        return mapping
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            dom = normalize_domain(str(row.get("domain") or ""))
+            cat = str(row.get("category") or "").strip().lower()
+            if dom and cat:
+                mapping[dom] = cat
+    LOGGER.info("[L2][agent ] Loaded %d categorized domains from %s", len(mapping), path)
+    return mapping
+
+
+def _default_categories_csv_path() -> Path:
+    """Duong dan mac dinh toi ``data/categories.csv`` trong repo du an."""
+    return Path(__file__).resolve().parents[1] / "data" / "categories.csv"
+
+
+@dataclass(frozen=True)
+class DNSPolicy:
+    """Phan quy tac loc DNS trich tu Policy JSON (docs/CONTRACT.md)."""
+
+    policy_id: str = "pol_default"
+    policy_version: int = 0
+    child_id: str = "ch_unknown"
+    set_by: str = "Phụ huynh"
+    blocked: frozenset[str] = frozenset()
+    allowed: frozenset[str] = frozenset()
+    blocked_categories: frozenset[str] = frozenset({"games", "social", "inappropriate"})
+    exempt: frozenset[str] = PERMANENT_EXEMPT_DOMAINS
+    safesearch: bool = True
+    block_doh: bool = True
+
+    @classmethod
+    def from_policy_dict(cls, raw: dict[str, Any]) -> DNSPolicy:
+        """Doc va chuan hoa truong ``domain_rules``, ``exempt``, ``safesearch`` tu Policy JSON."""
+        domain_rules = raw.get("domain_rules") or {}
+
+        blocked = frozenset(
+            dom
+            for item in (domain_rules.get("blocked") or [])
+            if (dom := normalize_domain(str(item)))
+        )
+        allowed = frozenset(
+            dom
+            for item in (domain_rules.get("allowed") or [])
+            if (dom := normalize_domain(str(item)))
+        )
+        blocked_cats_raw = domain_rules.get("blocked_categories")
+        if blocked_cats_raw is None:
+            blocked_categories = frozenset({"games", "social", "inappropriate"})
+        else:
+            blocked_categories = frozenset(
+                str(cat).strip().lower() for cat in blocked_cats_raw if str(cat).strip()
+            )
+
+        policy_exempt = frozenset(
+            dom for item in (raw.get("exempt") or []) if (dom := normalize_domain(str(item)))
+        )
+        # Luon hop voi danh sach mien chan vinh vien NT6 de khong policy nao xoa duoc.
+        exempt = PERMANENT_EXEMPT_DOMAINS | policy_exempt
+
+        set_by = str(raw.get("set_by") or "Phụ huynh").strip() or "Phụ huynh"
+        return cls(
+            policy_id=str(raw.get("policy_id", "pol_default")),
+            policy_version=int(raw.get("policy_version", 0)),
+            child_id=str(raw.get("child_id", "ch_unknown")),
+            set_by=set_by,
+            blocked=blocked,
+            allowed=allowed,
+            blocked_categories=blocked_categories,
+            exempt=exempt,
+            safesearch=bool(raw.get("safesearch", True)),
+            block_doh=bool(raw.get("block_doh", True)),
+        )
+
+
+@dataclass(frozen=True)
+class DNSDecision:
+    """Ket qua quyet dinh loc mot truy van DNS."""
+
+    action: DecisionAction
+    domain: str
+    rule: str
+    reason: str
+    safesearch_target: str | None = None
+    matched_entry: str | None = None
+
+
+@dataclass
+class DNSFilterEngine:
+    """Bo danh gia quy tac loc DNS, SafeSearch, DoH va tao su kien 7 truong."""
+
+    device_id: str
+    policy: DNSPolicy = field(default_factory=DNSPolicy)
+    category_map: dict[str, str] = field(default_factory=dict)
+    upstream_host: str = "1.1.1.1"
+    upstream_port: int = 53
+    upstream_timeout_sec: float = 2.0
+    upstream_forward_fn: UpstreamForwardFn | None = None
+    on_event: Callable[[dict[str, Any]], None] | None = None
+    on_block: Callable[[dict[str, str]], None] | None = None
+    query_dedup_sec: float = 0.0
+    monotonic_fn: Callable[[], float] = time.monotonic
+    wall_clock_fn: Callable[[], datetime] = field(default_factory=lambda: lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        self._lock = threading.RLock()
+        self._last_block: dict[str, str] | None = None
+        self._recent_queries_mono: dict[str, float] = {}
+        if isinstance(self.policy, dict):
+            self.policy = DNSPolicy.from_policy_dict(self.policy)
+        if not self.category_map:
+            default_csv = _default_categories_csv_path()
+            if default_csv.exists():
+                self.category_map = load_categories_csv(default_csv)
+
+    def update_policy(self, policy: DNSPolicy | dict[str, Any]) -> None:
+        """Nap nong chinh sach DNS moi khong can khoi dong lai DNS Proxy (L2)."""
+        new_policy = policy if isinstance(policy, DNSPolicy) else DNSPolicy.from_policy_dict(policy)
+        with self._lock:
+            old_version = self.policy.policy_version
+            self.policy = new_policy
+        LOGGER.info(
+            "[L2][agent ] Policy v%s -> v%s applied to dnsproxy (blocked=%d, cats=%d, safesearch=%s)",
+            old_version,
+            new_policy.policy_version,
+            len(new_policy.blocked),
+            len(new_policy.blocked_categories),
+            new_policy.safesearch,
+        )
+
+    def load_categories(self, csv_path: str | Path, *, merge: bool = False) -> int:
+        """Nap (hoac gop) bang phan loai ten mien tu tep CSV."""
+        loaded = load_categories_csv(csv_path)
+        with self._lock:
+            if merge:
+                self.category_map.update(loaded)
+            else:
+                self.category_map = loaded
+            return len(self.category_map)
+
+    def get_last_block(self) -> dict[str, str] | None:
+        """Tra ve thong tin chan ten mien gan nhat ``{subject, reason, set_by}``."""
+        with self._lock:
+            return dict(self._last_block) if self._last_block is not None else None
+
+    def clear_last_block(self) -> None:
+        """Xoa thong tin chan gan nhat."""
+        with self._lock:
+            self._last_block = None
+
+    def evaluate_domain(self, raw_domain: str) -> DNSDecision:
+        """Danh gia mot ten mien theo thu tu uu tien chuan.
+
+        Thu tu uu tien:
+        1. Mien chan (Exempt - bao gom danh sach vinh vien NT6)
+        2. Cho phep rieng (Allowed)
+        3. Chan rieng (Blocked)
+        4. Chan DoH endpoints / canary (M3)
+        5. Nhom danh muc bi chan (categories.csv)
+        6. Cuong che SafeSearch (neu bat)
+        7. Cho phep mac dinh
+        """
+        domain = normalize_domain(raw_domain)
+        if not domain:
+            return DNSDecision(
+                action="allow",
+                domain="",
+                rule="invalid",
+                reason="Tên miền trống hoặc không hợp lệ",
+            )
+
+        with self._lock:
+            policy = self.policy
+            categories = self.category_map
+
+        # 1. Mien chan (Exempt > tat ca quy tac khac - NT6).
+        exempt_match = matches_domain_set(domain, policy.exempt)
+        if exempt_match is not None:
+            return DNSDecision(
+                action="allow",
+                domain=domain,
+                rule="exempt",
+                reason="Thuộc danh sách miễn chặn an toàn",
+                matched_entry=exempt_match,
+            )
+
+        # 2. Cho phep rieng (Allowed > Blocked & Category).
+        allowed_match = matches_domain_set(domain, policy.allowed)
+        if allowed_match is not None:
+            return DNSDecision(
+                action="allow",
+                domain=domain,
+                rule="allowed",
+                reason="Thuộc danh sách tên miền được phép",
+                matched_entry=allowed_match,
+            )
+
+        # 3. Chan rieng (Blocked).
+        blocked_match = matches_domain_set(domain, policy.blocked)
+        if blocked_match is not None:
+            return DNSDecision(
+                action="block",
+                domain=domain,
+                rule="blocked",
+                reason="Tên miền nằm trong danh sách bị chặn",
+                matched_entry=blocked_match,
+            )
+
+        # 4. Doi pho DNS-over-HTTPS (DoH) va canary (M3 / F2).
+        matched_cat_domain, category = lookup_domain_category(domain, categories)
+        if policy.block_doh:
+            doh_match = matches_domain_set(domain, DOH_BLOCK_DOMAINS)
+            if doh_match is not None or category == "doh":
+                return DNSDecision(
+                    action="block",
+                    domain=domain,
+                    rule="doh",
+                    reason="Chặn DNS-over-HTTPS để bảo đảm bộ lọc hoạt động an toàn",
+                    matched_entry=doh_match or matched_cat_domain,
+                )
+
+        # 5. Chan theo 6 nhom danh muc tu categories.csv.
+        if category is not None and category in policy.blocked_categories:
+            label_vi = CATEGORY_LABELS_VI.get(category, category)
+            return DNSDecision(
+                action="block",
+                domain=domain,
+                rule=f"category:{category}",
+                reason=f"Trang thuộc nhóm danh mục bị chặn ({label_vi})",
+                matched_entry=matched_cat_domain,
+            )
+
+        # 6. Cuong che SafeSearch (F2).
+        if policy.safesearch and domain in SAFESEARCH_TARGETS:
+            return DNSDecision(
+                action="safesearch",
+                domain=domain,
+                rule="safesearch",
+                reason="Bật tìm kiếm an toàn SafeSearch",
+                safesearch_target=SAFESEARCH_TARGETS[domain],
+            )
+
+        # 7. Mac dinh cho phep.
+        return DNSDecision(
+            action="allow",
+            domain=domain,
+            rule="default",
+            reason="Được phép truy cập",
+        )
+
+    def _emit_event(self, event_type: str, domain: str, policy: DNSPolicy) -> None:
+        """Tao va gui su kien 7 truong toi thieu (subject = ten mien cap 2)."""
+        if event_type not in VALID_EVENT_TYPES:
+            return
+        subject = extract_second_level_domain(domain)
+        if not subject:
+            return
+
+        if event_type == "domain_query" and self.query_dedup_sec > 0.0:
+            now_mono = self.monotonic_fn()
+            with self._lock:
+                last_ts = self._recent_queries_mono.get(subject)
+                if last_ts is not None and (now_mono - last_ts) < self.query_dedup_sec:
+                    return
+                self._recent_queries_mono[subject] = now_mono
+
+        event = {
+            "ts": _format_utc_iso(self.wall_clock_fn()),
+            "device_id": self.device_id,
+            "child_id": policy.child_id,
+            "type": event_type,
+            "subject": subject,
+            "duration_sec": 0,
+            "policy_id": policy.policy_id,
+        }
+        if self.on_event is not None:
+            self.on_event(event)
+
+    def _forward_upstream(self, raw_query: bytes, expected_txid: int) -> bytes:
+        """Chuyen tiep goi DNS toi may chu upstream va kiem tra khop transaction ID.
+
+        Ly do bao mat: Kiem tra ``reply.header.id == expected_txid`` giup giam nguy co
+        chap nhan goi DNS phan hoi gia mao (off-path spoofing).
+        """
+        if self.upstream_forward_fn is not None:
+            raw_reply = self.upstream_forward_fn(raw_query)
+        else:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(self.upstream_timeout_sec)
+                sock.sendto(raw_query, (self.upstream_host, self.upstream_port))
+                raw_reply, _ = sock.recvfrom(4096)
+
+        parsed_reply = DNSRecord.parse(raw_reply)
+        if parsed_reply.header.id != expected_txid:
+            raise ValueError("Upstream DNS reply transaction ID mismatch")
+        return raw_reply
+
+    def _build_safesearch_reply(self, request: DNSRecord, target_domain: str) -> bytes:
+        """Tao ban ghi DNS CNAME + A/AAAA anh xa cong cu tim kiem sang SafeSearch."""
+        reply = request.reply()
+        reply.header.ra = 1
+        qname = request.q.qname
+        qtype = request.q.qtype
+        target_fqdn = target_domain.rstrip(".") + "."
+
+        reply.add_answer(RR(qname, QTYPE.CNAME, rdata=CNAME(target_fqdn), ttl=300))
+
+        # Phan giai them ban ghi A/AAAA cua target tu upstream de nslookup va trinh duyet dung ngay.
+        if qtype in (QTYPE.A, QTYPE.AAAA, QTYPE.ANY):
+            target_qtype = QTYPE.AAAA if qtype == QTYPE.AAAA else QTYPE.A
+            upstream_req = DNSRecord.question(target_fqdn, QTYPE[target_qtype])
+            try:
+                raw_up = self._forward_upstream(upstream_req.pack(), upstream_req.header.id)
+                parsed_up = DNSRecord.parse(raw_up)
+                for rr in parsed_up.rr:
+                    reply.add_answer(rr)
+            except Exception as exc:  # noqa: BLE001 - van giu CNAME neu upstream cham/loi
+                LOGGER.warning(
+                    "[L3][agent ] SafeSearch upstream lookup for %s failed: %s",
+                    target_domain,
+                    exc,
+                )
+        return reply.pack()
+
+    def handle_dns_packet(self, raw_packet: bytes) -> bytes:
+        """Xu ly 1 goi tin truy van DNS dang bytes va tra ve goi tin phan hoi."""
+        try:
+            request = DNSRecord.parse(raw_packet)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("[L3][agent ] Malformed DNS packet ignored: %s", exc)
+            return b""
+
+        if not request.questions:
+            reply = request.reply()
+            reply.header.rcode = RCODE.FORMERR
+            return reply.pack()
+
+        qname = normalize_domain(str(request.q.qname))
+        with self._lock:
+            policy = self.policy
+
+        decision = self.evaluate_domain(qname)
+
+        if decision.action == "block":
+            reply = request.reply()
+            reply.header.ra = 1
+            reply.header.rcode = RCODE.NXDOMAIN
+
+            subject_2ld = extract_second_level_domain(qname) or qname
+            block_info = {
+                "subject": subject_2ld,
+                "reason": decision.reason,
+                "set_by": policy.set_by,
+            }
+            with self._lock:
+                self._last_block = block_info
+            if self.on_block is not None:
+                self.on_block(block_info)
+            self._emit_event("blocked_domain", qname, policy)
+            LOGGER.info(
+                "[L3][agent ] Blocked domain %s by rule %s (set_by=%s)",
+                qname,
+                decision.rule,
+                policy.set_by,
+            )
+            return reply.pack()
+
+        if decision.action == "safesearch" and decision.safesearch_target:
+            self._emit_event("domain_query", qname, policy)
+            LOGGER.info(
+                "[L3][agent ] Enforced SafeSearch: %s -> %s",
+                qname,
+                decision.safesearch_target,
+            )
+            return self._build_safesearch_reply(request, decision.safesearch_target)
+
+        # Cho phep -> chuyen tiep toi upstream DNS (1.1.1.1:53 hoac tuy chon).
+        self._emit_event("domain_query", qname, policy)
+        try:
+            return self._forward_upstream(raw_packet, request.header.id)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("[L3][agent ] Upstream DNS error for %s: %s", qname, exc)
+            reply = request.reply()
+            reply.header.ra = 1
+            reply.header.rcode = RCODE.SERVFAIL
+            return reply.pack()
+
+
+class _ThreadingDNSUDPServer(socketserver.ThreadingUDPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        engine: DNSFilterEngine,
+    ) -> None:
+        self.engine = engine
+        super().__init__(server_address, _DNSUDPHandler)
+
+
+class _DNSUDPHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        raw_packet, sock = self.request
+        server: _ThreadingDNSUDPServer = self.server  # type: ignore[assignment]
+        response = server.engine.handle_dns_packet(raw_packet)
+        if response:
+            sock.sendto(response, self.client_address)
+
+
+class DNSProxyServer:
+    """May chu DNS Proxy UDP chay nen tai ``127.0.0.1:53`` (hoac cong tuy chon)."""
+
+    def __init__(
+        self,
+        engine: DNSFilterEngine,
+        *,
+        listen_host: str = "127.0.0.1",
+        listen_port: int = 53,
+    ) -> None:
+        self.engine = engine
+        self.listen_host = listen_host
+        self.listen_port = listen_port
+        self._server: _ThreadingDNSUDPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def bound_port(self) -> int:
+        """Cong UDP thuc te ma DNS Proxy dang lang nghe (huu ich khi dung port=0)."""
+        if self._server is None:
+            return self.listen_port
+        return int(self._server.server_address[1])
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None and self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        """Khoi dong DNS Proxy tren luong nen daemon."""
+        if self.is_running:
+            return
+        self._server = _ThreadingDNSUDPServer(
+            (self.listen_host, self.listen_port),
+            self.engine,
+        )
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.2},
+            name="ogk-dnsproxy",
+            daemon=True,
+        )
+        self._thread.start()
+        LOGGER.info(
+            "[L1][agent ] DNS Proxy listening on %s:%d (upstream=%s:%d)",
+            self.listen_host,
+            self.bound_port,
+            self.engine.upstream_host,
+            self.engine.upstream_port,
+        )
+
+    def stop(self) -> None:
+        """Dung DNS Proxy sach se va giai phong cong UDP."""
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+        LOGGER.info("[L1][agent ] DNS Proxy stopped")
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Chay doc lap DNS Proxy de kiem thu hoac demo M1/M3/L3."""
+    parser = argparse.ArgumentParser(description="OGK Local DNS Proxy")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=5353)
+    parser.add_argument("--upstream-host", default="1.1.1.1")
+    parser.add_argument("--upstream-port", type=int, default=53)
+    parser.add_argument("--categories", type=Path, default=None)
+    parser.add_argument("--block", action="append", default=[], help="Them ten mien chan thu")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cat_map = load_categories_csv(args.categories) if args.categories else {}
+    policy = DNSPolicy.from_policy_dict({"domain_rules": {"blocked": args.block}})
+    engine = DNSFilterEngine(
+        device_id="dev_cli",
+        policy=policy,
+        category_map=cat_map,
+        upstream_host=args.upstream_host,
+        upstream_port=args.upstream_port,
+    )
+    with DNSProxyServer(engine, listen_host=args.host, listen_port=args.port):
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
