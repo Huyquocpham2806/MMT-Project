@@ -109,16 +109,17 @@ def _make_blob(data: bytes) -> tuple[_DataBlob, ctypes.Array[ctypes.c_char]]:
 def dpapi_protect(
     data: bytes,
     *,
-    local_machine: bool = True,
+    local_machine: bool = False,
     entropy: bytes | None = None,
     description: str = "OGKAgentSecret",
 ) -> bytes:
     """Ma hoa du lieu nhay cam bang Windows DPAPI.
 
     Ly do bao mat: Theo AGENTS.md (#8) va F5, tuyet doi khong hardcode khoa ma hoa
-    hoac luu token dang van ban thuan tren dia. DPAPI uy thac viec quan ly khoa cho
-    he dieu hanh Windows (va dung co CRYPTPROTECT_UI_FORBIDDEN de chay an toan trong
-    Session 0 ma khong bao gio tre hop thoai).
+    hoac luu token dang van ban thuan tren dia. Mac dinh dung User-scope DPAPI
+    (``local_machine=False``) ket hop ``CRYPTPROTECT_UI_FORBIDDEN`` de khi chay duoi
+    quyen LocalSystem chi duy nhat SYSTEM moi giai ma duoc (ngan Standard User goi
+    ``CryptUnprotectData`` du co doc duoc tep).
     """
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError("data phai la bytes")
@@ -208,7 +209,7 @@ def save_protected_secret(
     path: Path,
     secret: bytes,
     *,
-    local_machine: bool = True,
+    local_machine: bool = False,
     entropy: bytes | None = None,
 ) -> None:
     """Ma hoa secret bang DPAPI va ghi ra tep dang base64."""
@@ -472,32 +473,119 @@ def is_interactive_user_logged_in() -> bool:
     return get_active_console_session_id() is not None
 
 
-def is_workstation_locked() -> bool:
-    """Kiem tra man hinh Windows hien dang o trang thai khoa hay khong.
+def _is_trusted_logonui_process(info: dict[str, Any]) -> bool:
+    """Xac minh tien trinh LogonUI.exe that su thuoc System32 va chay duoi quyen SYSTEM.
 
-    Hoat dong an toan tu ca Session 0 (Service) lan phien nguoi dung thuong:
-    - Kiem tra tien trinh ``LogonUI.exe`` (xuat hien khi man hinh dang khoa tren Win10/11).
-    - Bo sung kiem tra ``OpenInputDesktop`` khi chay trong phien nguoi dung.
+    Ly do bao mat: Chong ky thuat Standard User doi ten app bat ky thanh ``LogonUI.exe``
+    de danh lua ``is_workstation_locked()`` nham dong bang dem gio va tat khoa man hinh.
     """
-    if sys.platform != "win32":
+    name = str(info.get("name") or "").strip().lower()
+    if name != "logonui.exe":
+        return False
+    exe_raw = info.get("exe")
+    if not exe_raw:
+        return False
+    try:
+        resolved = str(Path(str(exe_raw)).resolve(strict=False))
+    except OSError:
+        resolved = str(exe_raw)
+    norm_exe = os.path.normcase(os.path.normpath(resolved))
+    expected_sys32 = os.path.normcase(
+        os.path.normpath(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"))
+    )
+    if norm_exe != os.path.join(expected_sys32, "logonui.exe"):
         return False
 
+    username = str(info.get("username") or "").strip().lower()
+    return username in ("nt authority\\system", "system") or username.endswith("\\system")
+
+
+def _query_wts_session_locked(session_id: int) -> bool | None:
+    """Tra cuu trang thai khoa phien Windows truc tiep qua WTSQuerySessionInformation.
+
+    Tra ve ``True`` (dang khoa), ``False`` (dang mo) hoac ``None`` neu API khong kha dung.
+    Tren Windows 8/10/11: ``WTSSessionInfoEx (25)`` -> ``SessionFlags == 0`` la LOCK,
+    ``1`` la UNLOCK.
+    """
+    if sys.platform != "win32":
+        return None
     try:
-        for proc in psutil.process_iter(["name"]):
-            name = (proc.info.get("name") or "").lower()
-            if name == "logonui.exe":
+        wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        buf = ctypes.c_void_p()
+        returned = ctypes.wintypes.DWORD(0)
+        # WTSSessionInfoEx = 25; WTS_CURRENT_SERVER_HANDLE = 0
+        ok = wtsapi32.WTSQuerySessionInformationW(
+            ctypes.c_void_p(0),
+            ctypes.wintypes.DWORD(session_id),
+            ctypes.c_int(25),
+            ctypes.byref(buf),
+            ctypes.byref(returned),
+        )
+        if not ok or not buf.value:
+            return None
+        try:
+            # WTSINFOEXW: Level (DWORD @0), Data.WTSINFOEX_LEVEL1_W:
+            # SessionId (DWORD @4), SessionState (DWORD @8), SessionFlags (LONG @12)
+            if returned.value < 16:
+                return None
+            level = ctypes.c_uint32.from_address(buf.value).value
+            if level != 1:
+                return None
+            session_flags = ctypes.c_int32.from_address(buf.value + 12).value
+            if session_flags == 0:  # WTS_SESSIONSTATE_LOCK (Win8/10/11)
+                return True
+            if session_flags == 1:  # WTS_SESSIONSTATE_UNLOCK
+                return False
+            return None
+        finally:
+            wtsapi32.WTSFreeMemory(buf)
+    except OSError:
+        return None
+
+
+def is_workstation_locked(
+    *,
+    process_iter_fn: Callable[[Sequence[str]], Any] | None = None,
+    wts_lock_query_fn: Callable[[int], bool | None] | None = None,
+    active_session_fn: Callable[[], int | None] | None = None,
+) -> bool:
+    """Kiem tra man hinh Windows hien dang o trang thai khoa hay khong.
+
+    Ly do bao mat:
+    1. Uu tien truy van truc tiep nhan Windows qua ``WTSQuerySessionInformation``
+       (``WTSSessionInfoEx``) de Standard User KHONG the gia mao.
+    2. Du phong kiem tra ``LogonUI.exe`` bat buoc dung duong dan ``System32\\LogonUI.exe``
+       va chu so huu ``NT AUTHORITY\\SYSTEM`` (ngan gia mao ten tien trinh).
+    """
+    if sys.platform != "win32" and process_iter_fn is None and wts_lock_query_fn is None:
+        return False
+
+    sid_fn = active_session_fn or get_active_console_session_id
+    wts_fn = wts_lock_query_fn or _query_wts_session_locked
+    session_id = sid_fn()
+    if session_id is not None:
+        wts_locked = wts_fn(session_id)
+        if wts_locked is not None:
+            return wts_locked
+
+    iter_fn = process_iter_fn or psutil.process_iter
+    try:
+        for proc in iter_fn(["name", "exe", "username"]):
+            info = proc.info if hasattr(proc, "info") else proc
+            if isinstance(info, dict) and _is_trusted_logonui_process(info):
                 return True
     except (psutil.Error, OSError):
         pass
 
-    try:
-        user32 = ctypes.windll.user32
-        desktop = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
-        if desktop:
-            user32.CloseDesktop(desktop)
-            return False
-    except OSError:
-        pass
+    if sys.platform == "win32" and process_iter_fn is None:
+        try:
+            user32 = ctypes.windll.user32
+            desktop = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+            if desktop:
+                user32.CloseDesktop(desktop)
+                return False
+        except OSError:
+            pass
     return False
 
 
@@ -678,10 +766,113 @@ def restore_interface_dns_dhcp(
     return True
 
 
+def get_active_network_interfaces() -> list[str]:
+    """Liet ke tat ca card mang dang hoat dong (Wi-Fi, Ethernet, USB Tethering...) tru loopback."""
+    active: list[str] = []
+    try:
+        for name, stats in psutil.net_if_stats().items():
+            lowered = name.lower()
+            if not stats.isup or "loopback" in lowered:
+                continue
+            if _SAFE_INTERFACE_RE.fullmatch(name.strip()):
+                active.append(name.strip())
+    except OSError:
+        pass
+    return active
+
+
+def set_interface_dns_ipv6(
+    interface_name: str,
+    dns_ip: str = "::1",
+    *,
+    runner: CommandRunner | None = None,
+) -> bool:
+    """Dat may chu DNS IPv6 ve loopback ``::1`` de chong vuot loc qua ISP IPv6 DNS (M3)."""
+    iface = _validate_interface_name(interface_name)
+    cleaned_ip = dns_ip.strip()
+    if cleaned_ip not in ("::1", "0:0:0:0:0:0:0:1"):
+        raise ValueError(f"Dia chi DNS IPv6 loopback khong hop le: {dns_ip!r}")
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    res = exec_fn(
+        [
+            "netsh",
+            "interface",
+            "ipv6",
+            "set",
+            "dnsservers",
+            f"name={iface}",
+            "static",
+            cleaned_ip,
+            "primary",
+            "validate=no",
+        ]
+    )
+    if res.returncode != 0:
+        LOGGER.warning(
+            "[L3][agent ] Failed to set IPv6 DNS %s on %s: %s",
+            cleaned_ip,
+            iface,
+            (res.stderr or res.stdout).strip(),
+        )
+        return False
+    LOGGER.info("[L3][agent ] Configured IPv6 DNS of interface %s -> %s", iface, cleaned_ip)
+    return True
+
+
+def restore_interface_dns_dhcp_ipv6(
+    interface_name: str,
+    *,
+    runner: CommandRunner | None = None,
+) -> bool:
+    """Khoi phuc cau hinh DNS IPv6 tu dong (DHCPv6/RA) khi Agent dung."""
+    iface = _validate_interface_name(interface_name)
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    res = exec_fn(
+        [
+            "netsh",
+            "interface",
+            "ipv6",
+            "set",
+            "dnsservers",
+            f"name={iface}",
+            "dhcp",
+        ]
+    )
+    return res.returncode == 0
+
+
+def flush_dns_cache(*, runner: CommandRunner | None = None) -> bool:
+    """Xoa bo dem DNS cua Windows (``DnsFlushResolverCache`` / ``ipconfig /flushdns``).
+
+    Ly do bao mat (L2/M3): Ngay sau khi phu huynh them ten mien chan moi, xoa cache DNS
+    cua Windows giup ten mien moi bi chan co hieu luc tuc thi ma khong doi het TTL cu.
+    """
+    if runner is not None:
+        res = runner(["ipconfig", "/flushdns"])
+        return res.returncode == 0
+    if sys.platform != "win32":
+        return True
+    try:
+        dnsapi = ctypes.WinDLL("dnsapi", use_last_error=True)
+        dnsapi.DnsFlushResolverCache.restype = ctypes.wintypes.BOOL
+        if dnsapi.DnsFlushResolverCache():
+            LOGGER.info("[L2][agent ] Flushed Windows DNS resolver cache")
+            return True
+    except OSError:
+        pass
+    res = _default_command_runner(["ipconfig", "/flushdns"])
+    return res.returncode == 0
+
+
 def ensure_loopback_dns(
     interface_name: str,
     expected_dns: str = "127.0.0.1",
     *,
+    enforce_ipv6: bool = False,
     runner: CommandRunner | None = None,
 ) -> tuple[bool, list[str]]:
     """Kiem tra va tu khoi phuc DNS card mang neu bi doi thu cong (M3 - chong 8.8.8.8).
@@ -693,6 +884,8 @@ def ensure_loopback_dns(
     """
     current = get_interface_dns_servers(interface_name, runner=runner)
     if current == [expected_dns]:
+        if enforce_ipv6:
+            set_interface_dns_ipv6(interface_name, "::1", runner=runner)
         return False, current
 
     LOGGER.warning(
@@ -702,24 +895,126 @@ def ensure_loopback_dns(
         expected_dns,
     )
     restored = set_interface_dns(interface_name, expected_dns, runner=runner)
+    if enforce_ipv6:
+        set_interface_dns_ipv6(interface_name, "::1", runner=runner)
     return restored, current
+
+
+def ensure_all_interfaces_loopback_dns(
+    interfaces: Sequence[str] | None = None,
+    *,
+    expected_dns: str = "127.0.0.1",
+    enforce_ipv6: bool = True,
+    runner: CommandRunner | None = None,
+) -> dict[str, bool]:
+    """Bao ve dong thoi TAT CA cac card mang dang bat (Wi-Fi, Ethernet, USB Tethering)."""
+    targets = list(interfaces) if interfaces is not None else get_active_network_interfaces()
+    results: dict[str, bool] = {}
+    for iface in targets:
+        try:
+            restored, _ = ensure_loopback_dns(
+                iface,
+                expected_dns=expected_dns,
+                enforce_ipv6=enforce_ipv6,
+                runner=runner,
+            )
+            results[iface] = restored
+        except ValueError:
+            continue
+    return results
+
+
+def launch_tray_in_active_session(
+    *,
+    local_token: str | None = None,
+    python_exe: str | None = None,
+) -> bool:
+    """Khoi chay lai Tray UI vao phien nguoi dung tuong tac tu Windows Service (Session 0).
+
+    Ly do bao mat (NT1): Khi tre dong tien trinh Tray UI o phien Standard User, Service
+    (chay quyen SYSTEM) chu dong mo lai Tray UI bang ``WTSQueryUserToken`` +
+    ``CreateProcessAsUser`` thay vi tu tat Service. Chi dung Agent khi khong the khoi
+    tao UI o muc he thong.
+    """
+    if sys.platform != "win32":
+        return False
+    session_id = get_active_console_session_id()
+    if session_id is None:
+        return False
+    try:
+        import win32process  # type: ignore[import-untyped]
+        import win32profile  # type: ignore[import-untyped]
+        import win32security  # type: ignore[import-untyped]
+        import win32ts  # type: ignore[import-untyped]
+
+        user_token = win32ts.WTSQueryUserToken(session_id)
+        dup_token = win32security.DuplicateTokenEx(
+            user_token,
+            win32security.SecurityIdentification,
+            win32security.TOKEN_ALL_ACCESS,
+            win32security.TokenPrimary,
+        )
+        env = win32profile.CreateEnvironmentBlock(dup_token, False)
+        if local_token:
+            env[LOCAL_TOKEN_ENV_VAR] = local_token
+        exe = python_exe or sys.executable
+        cmd_line = f'"{exe}" -m agent.tray'
+        startup = win32process.STARTUPINFO()
+        startup.lpDesktop = "winsta0\\default"
+        win32process.CreateProcessAsUser(
+            dup_token,
+            None,
+            cmd_line,
+            None,
+            None,
+            False,
+            win32process.CREATE_UNICODE_ENVIRONMENT | win32process.CREATE_NO_WINDOW,
+            env,
+            str(Path(__file__).resolve().parents[1]),
+            startup,
+        )
+        LOGGER.info("[L3][agent ] Relaunched Tray UI in active session %d", session_id)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("[L3][agent ] Unable to relaunch Tray UI in session %d: %s", session_id, exc)
+        return False
 
 
 def is_tray_process_running(
     process_iter_fn: Callable[[Sequence[str]], Any] = psutil.process_iter,
 ) -> bool:
-    """Kiem tra tien trinh Tray UI cua OGK co dang chay trong he thong khong (NT1)."""
+    """Kiem tra tien trinh Tray UI that cua OGK co dang chay trong he thong khong (NT1).
+
+    Ly do bao mat: Chong gia mao tien trinh an chua chuoi ``agent.tray`` trong tham so
+    (vi du ``cmd.exe /c echo agent.tray``) bang cach yeu cau dung nhom tham so lien ke
+    ``-m agent.tray`` tren ``python.exe``/``pythonw.exe`` hoac dung duong dan cai dat
+    ``Program Files\\OGK\\ogk-tray.exe``.
+    """
+    prog_ogk = os.path.normcase(
+        os.path.normpath(os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "OGK"))
+    )
     try:
-        for proc in process_iter_fn(["name", "cmdline"]):
+        for proc in process_iter_fn(["name", "exe", "cmdline"]):
             info = proc.info if hasattr(proc, "info") else proc
-            name = str(info.get("name") or "").lower()
+            name = str(info.get("name") or "").strip().lower()
+            exe_raw = info.get("exe")
             if name in ("ogk-tray.exe", "ogk_tray.exe"):
-                return True
-            cmdline = info.get("cmdline") or []
-            if isinstance(cmdline, (list, tuple)):
-                joined = " ".join(str(part).lower() for part in cmdline)
-                if "agent.tray" in joined:
+                if not exe_raw:
+                    continue
+                parent = os.path.dirname(
+                    os.path.normcase(
+                        os.path.normpath(str(Path(str(exe_raw)).resolve(strict=False)))
+                    )
+                )
+                if parent == prog_ogk or parent.startswith(prog_ogk + os.sep):
                     return True
+            if name in ("python.exe", "pythonw.exe", "python", "python3"):
+                cmdline = info.get("cmdline") or []
+                if isinstance(cmdline, (list, tuple)):
+                    tokens = [str(part).strip().lower() for part in cmdline]
+                    for idx in range(len(tokens) - 1):
+                        if tokens[idx] == "-m" and tokens[idx + 1] == "agent.tray":
+                            return True
     except (psutil.Error, OSError):
         return False
     return False

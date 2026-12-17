@@ -53,7 +53,9 @@ from agent.platform_win import (
     apply_admin_only_acl,
     apply_local_token_acl,
     configure_service_recovery,
-    ensure_loopback_dns,
+    ensure_all_interfaces_loopback_dns,
+    flush_dns_cache,
+    get_active_network_interfaces,
     get_data_dir,
     get_device_fingerprint,
     get_idle_seconds_local,
@@ -62,10 +64,11 @@ from agent.platform_win import (
     is_interactive_user_logged_in,
     is_tray_process_running,
     is_workstation_locked,
+    launch_tray_in_active_session,
     load_or_create_local_token,
     lock_active_session,
     restore_interface_dns_dhcp,
-    set_interface_dns,
+    restore_interface_dns_dhcp_ipv6,
     verify_local_token,
 )
 from agent.timekeeper import VALID_EVENT_TYPES, Timekeeper, default_schedule_6_11
@@ -81,8 +84,12 @@ _MAX_EVENT_QUEUE_SIZE = 50_000
 _MAX_PROCESSED_CMD_IDS = 512
 _IPC_AUTH_FAIL_LIMIT = 20
 _IPC_REQUEST_LIMIT = 10
+_IPC_IDLE_LIMIT = 120
 _IPC_RATE_WINDOW_SEC = 60.0
 _IPC_SOCKET_TIMEOUT_SEC = 5.0
+_APP_CHECKPOINT_INTERVAL_SEC = 300.0
+_WTS_SESSION_LOCK = 0x7
+_WTS_SESSION_UNLOCK = 0x8
 
 
 class PolicyVerificationError(RuntimeError):
@@ -389,9 +396,11 @@ class _LocalIPCHTTPServer(ThreadingHTTPServer):
         self.local_token = local_token
         self._auth_fail_limit = auth_fail_limit
         self._request_limit = request_limit
+        self._idle_limit = _IPC_IDLE_LIMIT
         self._rate_lock = threading.Lock()
         self._auth_failures: deque[float] = deque()
         self._child_requests: deque[float] = deque()
+        self._idle_reports: deque[float] = deque()
         super().__init__(server_address, _LocalIPCRequestHandler)
 
     def _prune(self, bucket: deque[float], now: float) -> None:
@@ -420,6 +429,16 @@ class _LocalIPCHTTPServer(ThreadingHTTPServer):
             if len(self._child_requests) >= self._request_limit:
                 return False
             self._child_requests.append(now)
+            return True
+
+    def allow_idle_report(self) -> bool:
+        """Gioi han tan suat POST /idle de chong spam khuech dai idle_sec (CWE-770)."""
+        now = time.monotonic()
+        with self._rate_lock:
+            self._prune(self._idle_reports, now)
+            if len(self._idle_reports) >= self._idle_limit:
+                return False
+            self._idle_reports.append(now)
             return True
 
 
@@ -531,6 +550,9 @@ class _LocalIPCRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/idle":
+            if not server.allow_idle_report():
+                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "too_many_requests"})
+                return
             idle_raw = body.get("idle_sec")
             if (
                 isinstance(idle_raw, bool)
@@ -639,11 +661,12 @@ class AgentConfig:
     enable_dns_proxy: bool = True
     dns_listen_host: str = "127.0.0.1"
     dns_listen_port: int = 53
+    dns_enable_tcp: bool = False
     dns_upstream_host: str = "1.1.1.1"
     dns_upstream_port: int = 53
     categories_csv: Path | None = None
     manage_system_dns: bool = False
-    network_interface: str = "Wi-Fi"
+    network_interface: str = ""
     tick_interval_sec: float = 1.0
     app_scan_interval_sec: float = 2.0
     heartbeat_interval_sec: float = 60.0
@@ -651,7 +674,10 @@ class AgentConfig:
     enforce_tray_presence: bool = True
     tray_grace_sec: float = 30.0
     tray_heartbeat_timeout_sec: float = 15.0
+    tray_relaunch_max_attempts: int = 2
     harden_acl: bool = False
+    ca_cert_path: Path | None = None
+    pinned_cert_sha256: str | None = None
 
 
 class OGKAgentCore:
@@ -671,9 +697,11 @@ class OGKAgentCore:
         is_user_logged_in_fn: Callable[[], bool] = is_interactive_user_logged_in,
         is_workstation_locked_fn: Callable[[], bool] = is_workstation_locked,
         is_tray_running_fn: Callable[[], bool] = is_tray_process_running,
+        launch_tray_fn: Callable[[], bool] | None = None,
         lock_workstation_fn: Callable[[], bool] = lock_active_session,
         local_idle_fn: Callable[[], float] = get_idle_seconds_local,
-        dns_watchdog_fn: Callable[[str], tuple[bool, list[str]]] | None = None,
+        flush_dns_fn: Callable[[], bool] | None = None,
+        dns_watchdog_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self.config = config or AgentConfig()
         self.data_dir = get_data_dir(self.config.data_dir)
@@ -687,8 +715,13 @@ class OGKAgentCore:
         self._is_tray_running_fn = is_tray_running_fn
         self._lock_workstation_fn = lock_workstation_fn
         self._local_idle_fn = local_idle_fn
+        self._flush_dns_fn = flush_dns_fn if flush_dns_fn is not None else flush_dns_cache
         self._dns_watchdog_fn = dns_watchdog_fn or (
-            lambda iface: ensure_loopback_dns(iface, expected_dns=self.config.dns_listen_host)
+            lambda iface: ensure_all_interfaces_loopback_dns(
+                interfaces=[iface] if iface else None,
+                expected_dns=self.config.dns_listen_host,
+                enforce_ipv6=True,
+            )
         )
 
         self._lock = threading.RLock()
@@ -703,6 +736,9 @@ class OGKAgentCore:
 
         self.store = store or LocalAgentStore(self.data_dir / "agent_cache.db")
         self.local_token = self.config.local_token or load_or_create_local_token(self.data_dir)
+        self._launch_tray_fn: Callable[[], bool] = launch_tray_fn or (
+            lambda: launch_tray_in_active_session(local_token=self.local_token)
+        )
 
         if self.config.harden_acl and is_current_process_admin():
             apply_admin_only_acl(self.data_dir)
@@ -747,6 +783,7 @@ class OGKAgentCore:
                 self.dns_engine,
                 listen_host=self.config.dns_listen_host,
                 listen_port=self.config.dns_listen_port,
+                enable_tcp=self.config.dns_enable_tcp,
             )
             if self.config.enable_dns_proxy
             else None
@@ -763,16 +800,21 @@ class OGKAgentCore:
         )
 
         # Trang thai tuong tac voi Tray UI va bo dem minh bach.
+        now_init = self._monotonic_fn()
         self._last_idle_sec: float = 0.0
         self._last_idle_report_mono: float | None = None
+        self._last_active_mono: float = now_init
         self._tray_last_seen_mono: float | None = None
         self._tray_missing_since_mono: float | None = None
-        self._tray_explicitly_invisible: bool = False
+        self._tray_relaunch_attempts: int = 0
+        self._last_tray_relaunch_mono: float | None = None
+        self._scm_session_locked: bool | None = None
         self._recent_enforcement_block: dict[str, str] | None = None
         self._blocked_count_today: int = 0
-        self._last_app_scan_mono: float = self._monotonic_fn() - self.config.app_scan_interval_sec
-        self._last_dns_check_mono: float = self._monotonic_fn()
-        self._last_state_save_mono: float = self._monotonic_fn()
+        self._last_app_scan_mono: float = now_init - self.config.app_scan_interval_sec
+        self._last_app_checkpoint_mono: float = now_init
+        self._last_dns_check_mono: float = now_init
+        self._last_state_save_mono: float = now_init
         self._last_lock_attempt_mono: float | None = None
         self._processed_command_ids: deque[str] = deque(maxlen=_MAX_PROCESSED_CMD_IDS)
         self._processed_command_set: set[str] = set()
@@ -922,6 +964,12 @@ class OGKAgentCore:
                 except Exception as exc:  # noqa: BLE001
                     LOGGER.warning("[L2][agent ] Failed to mirror policy to sync store: %s", exc)
 
+        if self.config.enable_dns_proxy:
+            try:
+                self._flush_dns_fn()
+            except OSError as exc:
+                LOGGER.warning("[L2][agent ] Failed to flush OS DNS cache: %s", exc)
+
         LOGGER.info(
             "[L2][agent ] Policy v%d verified OK, applied to timekeeper, appctl & dnsproxy",
             time_pol.policy_version,
@@ -993,42 +1041,59 @@ class OGKAgentCore:
     # Giao tiep Local IPC (Service <-> Tray UI) va minh bach NT1
     # ------------------------------------------------------------------
 
+    def set_scm_session_locked(self, locked: bool | None) -> None:
+        """Cap nhat trang thai khoa man hinh chuan tu thong bao SCM WTS_SESSION_LOCK/UNLOCK."""
+        with self._lock:
+            self._scm_session_locked = locked
+
     def mark_tray_seen(self) -> None:
         """Ghi nhan Tray UI dang hien dien va giao tiep voi Service."""
         with self._lock:
             self._tray_last_seen_mono = self._monotonic_fn()
             self._tray_missing_since_mono = None
+            self._tray_relaunch_attempts = 0
 
     def report_idle(self, idle_sec: float, *, tray_visible: bool | None = None) -> float:
-        """Nhan thoi gian idle (va trang thai hien thi tray) tu Tray UI.
+        """Nhan thoi gian idle tu Tray UI voi tran chong gia mao khong cong don.
 
-        Ly do bao mat: Chan gia mao ``idle_sec`` nhay coc vo ly (vi du nhay tu 0s len 9999s
-        chi trong 1 giay de dong bang bo dem gio) bang cach gioi han muc tang toi da theo
-        thoi gian monotonic thuc troi qua.
+        Ly do bao mat:
+        1. Dung moc ``_last_active_mono`` (khong cong don +5s moi request va khong tha
+           long lan goi dau tien) de chan ca loi gui 86400s lan dau lan spam POST /idle.
+        2. TUYET DOI khong cho client HTTP tu dung Service chi bang co ``tray_visible=False``
+           (ngan Standard User dung token cuc bo lam cong tac tu huy Service); thay vao do
+           dat lai trang thai de Service kiem tra va tu khoi chay lai Tray UI.
         """
         now_mono = self._monotonic_fn()
-        clamped = min(max(0.0, float(idle_sec)), 86400.0)
+        raw_idle = min(max(0.0, float(idle_sec)), 86400.0)
         with self._lock:
-            if self._last_idle_report_mono is not None:
-                elapsed = max(0.0, now_mono - self._last_idle_report_mono)
-                max_plausible = self._last_idle_sec + elapsed + 5.0
-                if clamped > max_plausible:
+            if raw_idle <= 5.0:
+                self._last_active_mono = max(self._last_active_mono, now_mono - raw_idle)
+                clamped = raw_idle
+            else:
+                max_plausible = max(0.0, now_mono - self._last_active_mono) + 2.0
+                if raw_idle > max_plausible:
                     LOGGER.warning(
-                        "[L3][agent ] Implausible idle_sec jump (%.1fs -> %.1fs in %.1fs); clamped",
-                        self._last_idle_sec,
-                        clamped,
-                        elapsed,
+                        "[L3][agent ] Implausible idle_sec=%.1fs (max_plausible=%.1fs); clamped",
+                        raw_idle,
+                        max_plausible,
                     )
                     clamped = max_plausible
+                else:
+                    clamped = raw_idle
             self._last_idle_sec = clamped
             self._last_idle_report_mono = now_mono
-            self._tray_last_seen_mono = now_mono
-            self._tray_missing_since_mono = None
             if tray_visible is False:
-                self._tray_explicitly_invisible = True
+                # Khong tu huy Service tuc thi; kich hoat quy trinh kiem tra/khoi chay lai Tray.
+                self._tray_last_seen_mono = None
+            else:
+                self._tray_last_seen_mono = now_mono
+                self._tray_missing_since_mono = None
+                self._tray_relaunch_attempts = 0
         if tray_visible is False:
-            LOGGER.error("[L3][agent ] Tray UI reported invisible; stopping agent (NT1)")
-            self.request_stop("tray_invisible")
+            LOGGER.warning(
+                "[L3][agent ] Client reported tray_visible=False; triggering Tray verification/relaunch"
+            )
+            self.check_tray_transparency()
         return clamped
 
     def get_local_status(self) -> dict[str, Any]:
@@ -1131,21 +1196,22 @@ class OGKAgentCore:
         }
 
     def check_tray_transparency(self) -> bool:
-        """Kiem tra rang buoc NT1: Tray icon bat buoc hien thi khi co nguoi dung dang nhap.
+        """Bao dam NT1 (luon hien Tray) NHUNG khong cho Standard User tu huy Service.
 
-        Tra ve False va tu dung Service neu Tray UI khong hien thi qua nguong cho phep.
+        Ly do bao mat:
+        - Khi co phien nguoi dung dang nhap ma Tray UI bi tat/mat ket noi, Service (SYSTEM)
+          se chu dong khoi chay lai Tray UI (``_launch_tray_fn``) va ghi nhan canh bao.
+        - Chi tu dung Service khi khong the khoi tao/hien thi Tray UI o muc he thong
+          sau ``tray_relaunch_max_attempts`` lan thu va qua ``tray_grace_sec`` (NT1).
         """
         if not self.config.enforce_tray_presence:
             return True
 
         now_mono = self._monotonic_fn()
-        with self._lock:
-            if self._tray_explicitly_invisible:
-                return False
-
         if not self._is_user_logged_in_fn():
             with self._lock:
                 self._tray_missing_since_mono = None
+                self._tray_relaunch_attempts = 0
             return True
 
         with self._lock:
@@ -1158,20 +1224,58 @@ class OGKAgentCore:
         if recently_polled or self._is_tray_running_fn():
             with self._lock:
                 self._tray_missing_since_mono = None
+                self._tray_relaunch_attempts = 0
             return True
 
+        # Tray vang mat -> thu tu khoi chay lai vao phien nguoi dung truoc khi ket luan loi UI.
+        should_attempt_relaunch = False
         with self._lock:
             if self._tray_missing_since_mono is None:
                 self._tray_missing_since_mono = now_mono
-                return True
             missing_sec = now_mono - self._tray_missing_since_mono
+            relaunch_cooldown_ok = (
+                self._last_tray_relaunch_mono is None
+                or (now_mono - self._last_tray_relaunch_mono) >= 5.0
+            )
+            if (
+                self._tray_relaunch_attempts < self.config.tray_relaunch_max_attempts
+                and relaunch_cooldown_ok
+            ):
+                self._tray_relaunch_attempts += 1
+                self._last_tray_relaunch_mono = now_mono
+                should_attempt_relaunch = True
+            policy_id = self.timekeeper.policy.policy_id
+            child_id = self.timekeeper.policy.child_id
+
+        if should_attempt_relaunch:
+            launched = False
+            try:
+                launched = bool(self._launch_tray_fn())
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("[L3][agent ] Tray relaunch attempt raised error: %s", exc)
+            self._record_event(
+                {
+                    "ts": self._wall_clock_fn().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "device_id": self.device_id,
+                    "child_id": child_id,
+                    "type": "quota_warning",
+                    "subject": "tray_relaunch" if launched else "tray_launch_failed",
+                    "duration_sec": 0,
+                    "policy_id": policy_id,
+                }
+            )
+            if launched:
+                with self._lock:
+                    self._tray_missing_since_mono = None
+                LOGGER.info("[L3][agent ] Relaunched Tray UI; keeping OGK Agent protected")
+                return True
 
         if missing_sec >= self.config.tray_grace_sec:
             LOGGER.error(
-                "[L3][agent ] Tray UI not visible in active user session for %.1fs; stopping agent (NT1)",
+                "[L3][agent ] Tray UI could not be displayed for %.1fs after relaunch attempts; stopping agent (NT1)",
                 missing_sec,
             )
-            self.request_stop("tray_missing")
+            self.request_stop("tray_unavailable")
             return False
         return True
 
@@ -1198,7 +1302,9 @@ class OGKAgentCore:
 
         now_mono = self._monotonic_fn()
         idle_sec = self._current_idle_sec(now_mono)
-        screen_locked = self._is_workstation_locked_fn()
+        with self._lock:
+            scm_locked = self._scm_session_locked
+        screen_locked = scm_locked if scm_locked is not None else self._is_workstation_locked_fn()
 
         with self._lock:
             tick_result = self.timekeeper.tick(idle_sec=idle_sec, screen_locked=screen_locked)
@@ -1224,6 +1330,12 @@ class OGKAgentCore:
                 self._record_event(ev)
             if scan_res.last_block is not None:
                 self._on_enforcement_block(scan_res.last_block)
+
+        # Chot thoi luong app dang mo dinh ky moi 5 phut (tranh mat so lieu khi tat nong may).
+        if (now_mono - self._last_app_checkpoint_mono) >= _APP_CHECKPOINT_INTERVAL_SEC:
+            self._last_app_checkpoint_mono = now_mono
+            for ev in self.appctl.flush_active_durations(clear_active=False):
+                self._record_event(ev)
 
         # Luu dinh ky trang thai bo dem gio moi 10s (chong reset quota khi tat nong/reboot may).
         if (now_mono - self._last_state_save_mono) >= 10.0:
@@ -1338,7 +1450,7 @@ class OGKAgentCore:
         if self.dns_server is not None:
             self.dns_server.start()
         if self.config.manage_system_dns:
-            set_interface_dns(self.config.network_interface, self.config.dns_listen_host)
+            self._dns_watchdog_fn(self.config.network_interface)
 
         worker_specs: list[tuple[str, Callable[[], None]]] = [
             ("ogk-enforce", self._enforcement_loop),
@@ -1382,7 +1494,20 @@ class OGKAgentCore:
         if self.ipc_server is not None:
             self.ipc_server.stop()
         if self.config.manage_system_dns:
-            restore_interface_dns_dhcp(self.config.network_interface)
+            targets = (
+                [self.config.network_interface]
+                if self.config.network_interface
+                else get_active_network_interfaces()
+            )
+            for iface in targets:
+                restore_interface_dns_dhcp(iface)
+                restore_interface_dns_dhcp_ipv6(iface)
+
+        for ev in self.appctl.flush_active_durations(clear_active=True):
+            try:
+                self._record_event(ev)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("[L4][agent ] Could not flush app_stop event on shutdown: %s", exc)
 
         try:
             self.persist_runtime_state()
@@ -1397,8 +1522,14 @@ class OGKAgentCore:
 # ----------------------------------------------------------------------
 
 
-def _build_sync_client(server_url: str, data_dir: Path) -> SyncClientProtocol | None:
-    """Tu dong nap ``AgentSyncClient`` tu ``agent/sync.py`` (Huy) neu da co trong repo."""
+def _build_sync_client(
+    server_url: str,
+    data_dir: Path,
+    *,
+    ca_cert_path: Path | None = None,
+    pinned_cert_sha256: str | None = None,
+) -> SyncClientProtocol | None:
+    """Tu dong nap ``AgentSyncClient`` tu ``agent/sync.py`` (Huy) kem TLS Cert Pinning."""
     if not server_url:
         return None
     try:
@@ -1406,7 +1537,12 @@ def _build_sync_client(server_url: str, data_dir: Path) -> SyncClientProtocol | 
     except ImportError:
         LOGGER.warning("[L0][agent ] agent.sync not installed yet; running in local-only mode")
         return None
-    return AgentSyncClient(server_url=server_url, state_dir=data_dir)
+    return AgentSyncClient(
+        server_url=server_url,
+        state_dir=data_dir,
+        ca_cert_path=ca_cert_path,
+        pinned_cert_sha256=pinned_cert_sha256,
+    )
 
 
 try:
@@ -1442,6 +1578,20 @@ if HAS_PYWIN32_SERVICE:
                 self._core.request_stop("scm_stop")
             win32event.SetEvent(self._win_stop_event)
 
+        def SvcShutdown(self) -> None:
+            """Xu ly khi Windows tat may: luu quota va chot thoi luong app dang mo."""
+            if self._core is not None:
+                self._core.request_stop("os_shutdown")
+            win32event.SetEvent(self._win_stop_event)
+
+        def SvcOtherEx(self, control: int, event_type: int, data: Any) -> None:
+            """Nhan su kien khoa/mo khoa phien Windows truc tiep tu SCM (chong gia mao LogonUI)."""
+            if control == win32service.SERVICE_CONTROL_SESSIONCHANGE and self._core is not None:
+                if event_type == _WTS_SESSION_LOCK:
+                    self._core.set_scm_session_locked(True)
+                elif event_type == _WTS_SESSION_UNLOCK:
+                    self._core.set_scm_session_locked(False)
+
         def SvcDoRun(self) -> None:
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
             servicemanager.LogMsg(
@@ -1451,20 +1601,34 @@ if HAS_PYWIN32_SERVICE:
             )
             data_dir = get_data_dir()
             server_url = ""
+            ca_cert_path: Path | None = None
+            pinned_sha256: str | None = None
             cfg_file = data_dir / "agent_config.json"
             if cfg_file.exists():
                 try:
                     raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
                     server_url = str(raw_cfg.get("server_url") or "")
+                    if raw_cfg.get("ca_cert_path"):
+                        ca_cert_path = Path(str(raw_cfg["ca_cert_path"]))
+                    if raw_cfg.get("pinned_cert_sha256"):
+                        pinned_sha256 = str(raw_cfg["pinned_cert_sha256"]).strip()
                 except (OSError, json.JSONDecodeError):
                     server_url = ""
 
-            sync_client = _build_sync_client(server_url, data_dir)
+            sync_client = _build_sync_client(
+                server_url,
+                data_dir,
+                ca_cert_path=ca_cert_path,
+                pinned_cert_sha256=pinned_sha256,
+            )
             self._core = OGKAgentCore(
                 AgentConfig(
                     data_dir=data_dir,
                     harden_acl=True,
+                    dns_enable_tcp=True,
                     enforce_tray_presence=True,
+                    ca_cert_path=ca_cert_path,
+                    pinned_cert_sha256=pinned_sha256,
                 ),
                 sync_client=sync_client,
             )
@@ -1495,6 +1659,8 @@ def main(argv: list[str] | None = None) -> int:
         "--server-url", default="", help="URL OGK Server (vi du http://127.0.0.1:8000)"
     )
     parser.add_argument("--data-dir", type=Path, default=None, help="Thu muc du lieu cuc bo")
+    parser.add_argument("--ca-cert", type=Path, default=None, help="Duong dan chung chi CA pin TLS")
+    parser.add_argument("--pin-sha256", default="", help="SHA-256 fingerprint chung chi Server")
     parser.add_argument("--ipc-port", type=int, default=LOCAL_IPC_PORT)
     parser.add_argument("--dns-port", type=int, default=5353)
     parser.add_argument("--no-dns-proxy", action="store_true")
@@ -1510,12 +1676,18 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     data_dir = get_data_dir(parsed.data_dir)
+    pinned_sha256 = parsed.pin_sha256.strip() or None
 
     if parsed.configure_recovery:
         return 0 if configure_service_recovery(DEFAULT_SERVICE_NAME) else 1
 
     if parsed.ping:
-        sync_client = _build_sync_client(parsed.server_url, data_dir)
+        sync_client = _build_sync_client(
+            parsed.server_url,
+            data_dir,
+            ca_cert_path=parsed.ca_cert,
+            pinned_cert_sha256=pinned_sha256,
+        )
         if sync_client is None:
             LOGGER.error("[L0][agent ] Can --server-url va module agent.sync de ping Server")
             return 1
@@ -1523,7 +1695,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if parsed.enroll:
-        sync_client = _build_sync_client(parsed.server_url, data_dir)
+        # Khoa ACL SYSTEM/Administrators ngay truoc khi ghi device_creds.dat (chong lo secret).
+        if is_current_process_admin():
+            apply_admin_only_acl(data_dir)
+        sync_client = _build_sync_client(
+            parsed.server_url,
+            data_dir,
+            ca_cert_path=parsed.ca_cert,
+            pinned_cert_sha256=pinned_sha256,
+        )
         if sync_client is None or not hasattr(sync_client, "enroll"):
             LOGGER.error("[L1][agent ] Can --server-url va module agent.sync de ghep doi")
             return 1
@@ -1532,10 +1712,17 @@ def main(argv: list[str] | None = None) -> int:
             fingerprint=get_device_fingerprint(),
             hostname=socket.gethostname(),
         )
+        if is_current_process_admin():
+            apply_admin_only_acl(data_dir)
         return 0
 
     if parsed.dev:
-        sync_client = _build_sync_client(parsed.server_url, data_dir)
+        sync_client = _build_sync_client(
+            parsed.server_url,
+            data_dir,
+            ca_cert_path=parsed.ca_cert,
+            pinned_cert_sha256=pinned_sha256,
+        )
         core = OGKAgentCore(
             AgentConfig(
                 data_dir=data_dir,

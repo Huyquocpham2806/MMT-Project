@@ -17,8 +17,9 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -62,6 +63,31 @@ def _parse_utc_iso(value: str | datetime) -> datetime:
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+DEFAULT_POLICY_TIMEZONE = "Asia/Ho_Chi_Minh"
+DEFAULT_UNLOCK_MINUTES = 30
+DEFAULT_OFFLINE_FORWARD_JUMP_SEC = 16 * 3600.0
+
+
+def _resolve_policy_tz(tz_name: str) -> tzinfo:
+    """Chuyen ten mui gio IANA thanh tzinfo, doc lap voi mui gio OS (chong doi Timezone).
+
+    Co du phong UTC+7 cho ``Asia/Ho_Chi_Minh`` khi Windows khong cai goi ``tzdata``.
+    """
+    cleaned = tz_name.strip() or DEFAULT_POLICY_TIMEZONE
+    if cleaned.upper() in ("UTC", "ETC/UTC", "Z"):
+        return UTC
+    try:
+        return ZoneInfo(cleaned)
+    except ZoneInfoNotFoundError:
+        if cleaned in ("Asia/Ho_Chi_Minh", "Asia/Saigon"):
+            return timezone(timedelta(hours=7))
+        LOGGER.warning(
+            "[L2][agent ] Unknown timezone %r without tzdata; falling back to UTC+7",
+            cleaned,
+        )
+        return timezone(timedelta(hours=7))
+
+
 @dataclass(frozen=True)
 class TimePolicy:
     """Ban sao gon gang cua cac truong thoi gian trong Policy JSON (CONTRACT.md)."""
@@ -77,6 +103,7 @@ class TimePolicy:
     grace_sec: int = 60
     offline_mode: Literal["fail_open_limited", "fail_closed"] = "fail_open_limited"
     offline_after_days: int = 3
+    timezone: str = DEFAULT_POLICY_TIMEZONE
 
     @classmethod
     def from_policy_dict(cls, raw: dict[str, Any]) -> TimePolicy:
@@ -108,6 +135,9 @@ class TimePolicy:
         offline_after_days = max(1, int(offline_raw.get("after_days", 3)))
 
         set_by = str(raw.get("set_by") or "Phụ huynh").strip() or "Phụ huynh"
+        tz_name = str(raw.get("timezone") or DEFAULT_POLICY_TIMEZONE).strip() or (
+            DEFAULT_POLICY_TIMEZONE
+        )
 
         return cls(
             policy_id=str(raw.get("policy_id", "pol_default")),
@@ -121,6 +151,7 @@ class TimePolicy:
             grace_sec=grace_sec,
             offline_mode=offline_mode_raw,  # type: ignore[arg-type]
             offline_after_days=offline_after_days,
+            timezone=tz_name,
         )
 
 
@@ -151,6 +182,8 @@ class Timekeeper:
         *,
         idle_threshold_sec: float = 300.0,
         clock_tamper_threshold_sec: float = 60.0,
+        offline_forward_jump_threshold_sec: float = DEFAULT_OFFLINE_FORWARD_JUMP_SEC,
+        default_unlock_minutes: int = DEFAULT_UNLOCK_MINUTES,
         monotonic_fn: Callable[[], float] = time.monotonic,
         wall_clock_fn: Callable[[], datetime] | None = None,
         local_tz: tzinfo | None = None,
@@ -158,12 +191,11 @@ class Timekeeper:
         self.device_id = device_id
         self.idle_threshold_sec = idle_threshold_sec
         self.clock_tamper_threshold_sec = clock_tamper_threshold_sec
+        self.offline_forward_jump_threshold_sec = offline_forward_jump_threshold_sec
+        self.default_unlock_minutes = max(1, int(default_unlock_minutes))
         self._monotonic_fn = monotonic_fn
         self._wall_clock_fn: Callable[[], datetime] = (
             wall_clock_fn if wall_clock_fn is not None else lambda: datetime.now(UTC)
-        )
-        self._local_tz: tzinfo = (
-            local_tz if local_tz is not None else datetime.now().astimezone().tzinfo or UTC
         )
 
         if policy is None:
@@ -172,6 +204,13 @@ class Timekeeper:
             self.policy = policy
         else:
             self.policy = TimePolicy.from_policy_dict(policy)
+
+        # Ly do bao mat: Khong tin mui gio OS cuc bo (tre co the doi Windows timezone +12h
+        # de dich chuyen lich 7x48). Mac dinh dung mui gio ghim trong Policy da ky HMAC.
+        self._explicit_local_tz = local_tz
+        self._local_tz: tzinfo = (
+            local_tz if local_tz is not None else _resolve_policy_tz(self.policy.timezone)
+        )
 
         # Neo dong ho tin cay (Trusted Clock):
         # Moi tinh toan thoi luong va lich tuan dua tren (anchor_utc + delta_monotonic)
@@ -183,7 +222,7 @@ class Timekeeper:
         self._anchor_utc: datetime = now_wall
         self._last_mono: float = now_mono
         self._last_wall: datetime = now_wall
-        self._last_server_sync_mono: float = now_mono
+        self._last_server_sync_utc: datetime = now_wall
 
         self._current_local_date = self._trusted_local_now(now_mono).date()
         self._used_sec_today: float = 0.0
@@ -193,7 +232,7 @@ class Timekeeper:
         self._state: AgentState = "active"
         self._grace_deadline_mono: float | None = None
         self._manual_lock: bool = False
-        self._manual_unlock_override: bool = False
+        self._unlock_override_until_mono: float | None = None
         self._lock_event_emitted: bool = False
         self._clock_tamper_detected: bool = False
         self._last_tamper_event_mono: float | None = None
@@ -267,9 +306,18 @@ class Timekeeper:
         return None
 
     def _is_offline_expired(self, now_mono: float) -> bool:
-        """Kiem tra thiet bi da mat ket noi server qua so ngay cau hinh chua."""
-        offline_sec = max(0.0, now_mono - self._last_server_sync_mono)
+        """Kiem tra thiet bi da mat ket noi server qua so ngay cau hinh chua (ben qua reboot)."""
+        offline_sec = max(
+            0.0, (self._trusted_utc_now(now_mono) - self._last_server_sync_utc).total_seconds()
+        )
         return offline_sec >= self.policy.offline_after_days * 86400.0
+
+    def _has_active_unlock_override(self, now_mono: float) -> bool:
+        """Lenh unlock chi co hieu luc co thoi han (khong bo qua luat suot ca ngay)."""
+        return (
+            self._unlock_override_until_mono is not None
+            and now_mono < self._unlock_override_until_mono
+        )
 
     def _rollover_day_if_needed(self, local_dt: datetime) -> None:
         """Sang ngay moi theo gio tin cay thi dat lai bo dem hom nay."""
@@ -284,7 +332,7 @@ class Timekeeper:
             self._warned_thresholds.clear()
             self._grace_deadline_mono = None
             self._lock_event_emitted = False
-            self._manual_unlock_override = False
+            self._unlock_override_until_mono = None
             if not self._manual_lock:
                 self._last_block = None
 
@@ -344,10 +392,10 @@ class Timekeeper:
         return None
 
     def export_state(self) -> dict[str, Any]:
-        """Xuat trang thai dem gio trong ngay va moc UTC tin cay cao nhat de luu xuong SQLite.
+        """Xuat trang thai dem gio, moc UTC cao nhat va moc dong bo server de luu xuong SQLite.
 
-        Ly do bao mat: Ngan chan viec tre khoi dong lai may tinh (hoac lui dong ho BIOS/Windows
-        khi mat mang) de dat lai ``used_sec_today`` ve 0.
+        Ly do bao mat: Ngan chan viec tre khoi dong lai may tinh, lui/tua tien dong ho BIOS
+        khi mat mang de reset ``used_sec_today`` ve 0 hoac reset bo dem offline 3 ngay.
         """
         now_mono = self._monotonic_fn()
         trusted_utc = self._trusted_utc_now(now_mono)
@@ -356,24 +404,34 @@ class Timekeeper:
             "used_sec_today": round(self._used_sec_today, 3),
             "bonus_sec_today": round(self._bonus_sec_today, 3),
             "last_trusted_utc": _format_utc_iso(trusted_utc),
+            "last_server_sync_utc": _format_utc_iso(self._last_server_sync_utc),
         }
 
     def restore_state(self, saved: dict[str, Any]) -> dict[str, Any] | None:
-        """Khoi phuc trang thai da luu sau khi khoi dong lai Service va chong lui dong ho BIOS.
+        """Khoi phuc trang thai sau khi khoi dong lai Service va chong lui/tua tien dong ho BIOS.
 
-        Neu dong ho Windows hien tai nho hon ``last_trusted_utc`` qua nguong, giu nguyen moc
-        thoi gian tin cay cao nhat (high-water mark) va phat su kien ``clock_tamper``.
+        Ly do bao mat:
+        - Neu dong ho hien tai lui sau ``last_trusted_utc`` qua nguong -> giu moc cao nhat.
+        - Neu dong ho hien tai tua TIEN bat thuong qua ``offline_forward_jump_threshold_sec``
+          khi chua co ``server_ts`` xac thuc -> khong cho reset quota ve 0 hoac nhay sang cuoi
+          tuan (chi cho sang ngay moi khi nhan ``server_ts`` tu Server).
+        - Khoi phuc ``last_server_sync_utc`` de reboot khong reset bo dem offline 3 ngay.
         """
         if not isinstance(saved, dict):
             return None
         now_mono = self._monotonic_fn()
         tamper_event: dict[str, Any] | None = None
 
+        saved_sync_raw = saved.get("last_server_sync_utc")
+        if isinstance(saved_sync_raw, str) and saved_sync_raw.strip():
+            self._last_server_sync_utc = _parse_utc_iso(saved_sync_raw)
+
         saved_utc_raw = saved.get("last_trusted_utc")
         if isinstance(saved_utc_raw, str) and saved_utc_raw.strip():
             saved_utc = _parse_utc_iso(saved_utc_raw)
             current_anchor = self._trusted_utc_now(now_mono)
             rollback_sec = (saved_utc - current_anchor).total_seconds()
+            forward_jump_sec = (current_anchor - saved_utc).total_seconds()
             if rollback_sec > self.clock_tamper_threshold_sec:
                 self._anchor_utc = saved_utc
                 self._anchor_mono = now_mono
@@ -387,6 +445,21 @@ class Timekeeper:
                     event_type="quota_warning",
                     subject="clock_tamper",
                     duration_sec=round(rollback_sec),
+                    now_mono=now_mono,
+                )
+            elif forward_jump_sec >= self.offline_forward_jump_threshold_sec:
+                self._anchor_utc = saved_utc
+                self._anchor_mono = now_mono
+                self._clock_tamper_detected = True
+                self._last_tamper_event_mono = now_mono
+                LOGGER.warning(
+                    "[L3][agent ] Suspicious offline forward clock jump (%.1fs); holding previous date until server_ts sync",
+                    forward_jump_sec,
+                )
+                tamper_event = self._make_event(
+                    event_type="quota_warning",
+                    subject="clock_tamper",
+                    duration_sec=round(forward_jump_sec),
                     now_mono=now_mono,
                 )
 
@@ -418,6 +491,8 @@ class Timekeeper:
         )
         old_version = self.policy.policy_version
         self.policy = new_policy
+        if self._explicit_local_tz is None:
+            self._local_tz = _resolve_policy_tz(self.policy.timezone)
         # Cho phep nhac lai neu phu huynh thay doi nguong/han muc.
         now_mono = self._monotonic_fn()
         remaining = self.remaining_sec(now_mono)
@@ -447,7 +522,7 @@ class Timekeeper:
         # Cap nhat diem neo tin cay theo gio server (khong cho gio lui gay giam quota).
         self._anchor_utc = server_utc
         self._anchor_mono = mono
-        self._last_server_sync_mono = mono
+        self._last_server_sync_utc = server_utc
 
         skew_sec = (wall_utc - server_utc).total_seconds()
         if abs(skew_sec) > self.clock_tamper_threshold_sec:
@@ -479,7 +554,7 @@ class Timekeeper:
 
         if cmd == "lock":
             self._manual_lock = True
-            self._manual_unlock_override = False
+            self._unlock_override_until_mono = None
             self._grace_deadline_mono = None
             self._state = "locked"
             self._last_block = self._make_block_info(
@@ -491,8 +566,12 @@ class Timekeeper:
 
         elif cmd == "unlock":
             was_locked = self._state == "locked"
+            unlock_min = self.default_unlock_minutes if minutes is None else int(minutes)
+            if unlock_min <= 0:
+                raise ValueError("minutes cho lenh unlock phai > 0")
             self._manual_lock = False
-            self._manual_unlock_override = True
+            # Gioi han thoi han unlock (mac dinh 30 phut) de khong vo hieu hoa luat ca ngay.
+            self._unlock_override_until_mono = mono + unlock_min * 60.0
             self._grace_deadline_mono = None
             self._lock_event_emitted = False
             self._state = "active"
@@ -500,8 +579,14 @@ class Timekeeper:
             if was_locked:
                 self._last_mono = mono
                 self._last_wall = self._wall_clock_fn().astimezone(UTC)
-            events.append(self._make_event("override_granted", "parent_unlock", 0, mono))
-            LOGGER.info("[L5][agent ] Executed urgent command UNLOCK by %s", actor)
+            events.append(
+                self._make_event("override_granted", "parent_unlock", unlock_min * 60, mono)
+            )
+            LOGGER.info(
+                "[L5][agent ] Executed urgent command UNLOCK (%d min) by %s",
+                unlock_min,
+                actor,
+            )
 
         elif cmd == "add_time":
             add_min = 15 if minutes is None else int(minutes)
@@ -598,7 +683,8 @@ class Timekeeper:
 
         # 4. Kiem tra lich tuan 7x48 (ngoai khung gio cho phep -> khoa trong <= 5s).
         schedule_allowed = self._is_schedule_allowed(local_now)
-        if not schedule_allowed and not self._manual_unlock_override:
+        unlock_override_active = self._has_active_unlock_override(now_mono)
+        if not schedule_allowed and not unlock_override_active:
             if offline_expired and self.policy.offline_mode == "fail_open_limited":
                 LOGGER.info(
                     "[L3][agent ] Offline > %d days (fail_open_limited): skip hard schedule lock",
@@ -639,7 +725,7 @@ class Timekeeper:
         remaining_sec = max(0.0, budget_sec - self._used_sec_today)
 
         # 6. Neu van con han muc ngay -> phat canh bao 10 / 5 / 1 phut.
-        if remaining_sec > 0.0 or self._manual_unlock_override:
+        if remaining_sec > 0.0 or unlock_override_active:
             self._grace_deadline_mono = None
             self._lock_event_emitted = False
             self._state = "idle" if (screen_locked or is_idle) else "active"
@@ -785,7 +871,7 @@ class Timekeeper:
         local_now = self._trusted_local_now(mono)
         if (
             not self._is_schedule_allowed(local_now)
-            and not self._manual_unlock_override
+            and not self._has_active_unlock_override(mono)
             and not (
                 self._is_offline_expired(mono) and self.policy.offline_mode == "fail_open_limited"
             )

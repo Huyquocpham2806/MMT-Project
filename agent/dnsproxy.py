@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import csv
 import logging
+import re
 import socket
 import socketserver
+import struct
 import threading
 import time
 from collections import deque
@@ -83,6 +85,7 @@ SAFESEARCH_TARGETS: dict[str, str] = {
     "google.com": "forcesafesearch.google.com",
     "www.google.com": "forcesafesearch.google.com",
     "m.google.com": "forcesafesearch.google.com",
+    "images.google.com": "forcesafesearch.google.com",
     "encrypted.google.com": "forcesafesearch.google.com",
     "google.com.vn": "forcesafesearch.google.com",
     "www.google.com.vn": "forcesafesearch.google.com",
@@ -90,7 +93,26 @@ SAFESEARCH_TARGETS: dict[str, str] = {
     "www.bing.com": "strict.bing.com",
     "duckduckgo.com": "safe.duckduckgo.com",
     "www.duckduckgo.com": "safe.duckduckgo.com",
+    "search.brave.com": "forcesafe.search.brave.com",
+    "yandex.com": "familysearch.yandex.ru",
+    "www.yandex.com": "familysearch.yandex.ru",
 }
+
+# Phu toan bo ten mien khu vuc cua Google (google.co.uk, google.com.sg, images.google.jp...).
+_GOOGLE_SAFESEARCH_RE = re.compile(
+    r"^(?:(?:www|m|images|video|encrypted)\.)?google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$"
+)
+
+
+def resolve_safesearch_target(domain: str) -> str | None:
+    """Tra ve ten mien SafeSearch dich neu ``domain`` la cong cu tim kiem can ep SafeSearch."""
+    direct = SAFESEARCH_TARGETS.get(domain)
+    if direct is not None:
+        return direct
+    if _GOOGLE_SAFESEARCH_RE.fullmatch(domain):
+        return "forcesafesearch.google.com"
+    return None
+
 
 CATEGORY_LABELS_VI: dict[str, str] = {
     "education": "Giáo dục",
@@ -393,29 +415,7 @@ class DNSFilterEngine:
                 matched_entry=exempt_match,
             )
 
-        # 2. Cho phep rieng (Allowed > Blocked & Category).
-        allowed_match = matches_domain_set(domain, policy.allowed)
-        if allowed_match is not None:
-            return DNSDecision(
-                action="allow",
-                domain=domain,
-                rule="allowed",
-                reason="Thuộc danh sách tên miền được phép",
-                matched_entry=allowed_match,
-            )
-
-        # 3. Chan rieng (Blocked).
-        blocked_match = matches_domain_set(domain, policy.blocked)
-        if blocked_match is not None:
-            return DNSDecision(
-                action="block",
-                domain=domain,
-                rule="blocked",
-                reason="Tên miền nằm trong danh sách bị chặn",
-                matched_entry=blocked_match,
-            )
-
-        # 4. Doi pho DNS-over-HTTPS (DoH) va canary (M3 / F2).
+        # 2. Doi pho DNS-over-HTTPS (DoH) va canary (dat truoc Allowed de khong bi vo tinh tat).
         matched_cat_domain, category = lookup_domain_category(domain, categories)
         if policy.block_doh:
             doh_match = matches_domain_set(domain, DOH_BLOCK_DOMAINS)
@@ -428,7 +428,41 @@ class DNSFilterEngine:
                     matched_entry=doh_match or matched_cat_domain,
                 )
 
-        # 5. Chan theo 6 nhom danh muc tu categories.csv.
+        allowed_match = matches_domain_set(domain, policy.allowed)
+        blocked_match = matches_domain_set(domain, policy.blocked)
+
+        # 3. Cuong che SafeSearch (F2) - khong bi vo hieu hoa khi phu huynh them google.com vao allowed.
+        safesearch_target = resolve_safesearch_target(domain) if policy.safesearch else None
+        if safesearch_target is not None and (blocked_match is None or allowed_match is not None):
+            return DNSDecision(
+                action="safesearch",
+                domain=domain,
+                rule="safesearch",
+                reason="Bật tìm kiếm an toàn SafeSearch",
+                safesearch_target=safesearch_target,
+            )
+
+        # 4. Cho phep rieng (Allowed > Blocked & Category).
+        if allowed_match is not None:
+            return DNSDecision(
+                action="allow",
+                domain=domain,
+                rule="allowed",
+                reason="Thuộc danh sách tên miền được phép",
+                matched_entry=allowed_match,
+            )
+
+        # 5. Chan rieng (Blocked).
+        if blocked_match is not None:
+            return DNSDecision(
+                action="block",
+                domain=domain,
+                rule="blocked",
+                reason="Tên miền nằm trong danh sách bị chặn",
+                matched_entry=blocked_match,
+            )
+
+        # 6. Chan theo 6 nhom danh muc tu categories.csv.
         if category is not None and category in policy.blocked_categories:
             label_vi = CATEGORY_LABELS_VI.get(category, category)
             return DNSDecision(
@@ -437,16 +471,6 @@ class DNSFilterEngine:
                 rule=f"category:{category}",
                 reason=f"Trang thuộc nhóm danh mục bị chặn ({label_vi})",
                 matched_entry=matched_cat_domain,
-            )
-
-        # 6. Cuong che SafeSearch (F2).
-        if policy.safesearch and domain in SAFESEARCH_TARGETS:
-            return DNSDecision(
-                action="safesearch",
-                domain=domain,
-                rule="safesearch",
-                reason="Bật tìm kiếm an toàn SafeSearch",
-                safesearch_target=SAFESEARCH_TARGETS[domain],
             )
 
         # 7. Mac dinh cho phep.
@@ -507,10 +531,13 @@ class DNSFilterEngine:
         if self.upstream_forward_fn is not None:
             raw_reply = self.upstream_forward_fn(raw_query)
         else:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            family = socket.AF_INET6 if ":" in self.upstream_host else socket.AF_INET
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(self.upstream_timeout_sec)
-                sock.sendto(raw_query, (self.upstream_host, self.upstream_port))
-                raw_reply, _ = sock.recvfrom(4096)
+                # Dung sock.connect() de nhan OS tu loai bo goi UDP gia mao tu IP/port khac.
+                sock.connect((self.upstream_host, self.upstream_port))
+                sock.sendall(raw_query)
+                raw_reply = sock.recv(4096)
 
         parsed_reply = DNSRecord.parse(raw_reply)
         if parsed_reply.header.id != expected_txid:
@@ -636,7 +663,7 @@ class DNSFilterEngine:
 
 
 class _PooledDNSUDPServer(socketserver.UDPServer):
-    """UDP Server dung ThreadPool co gioi han de chong DoS tran luong (CWE-400)."""
+    """UDP Server dung ThreadPool + Semaphore gioi han hang doi de chong DoS (CWE-400)."""
 
     allow_reuse_address = True
 
@@ -646,12 +673,22 @@ class _PooledDNSUDPServer(socketserver.UDPServer):
         engine: DNSFilterEngine,
         max_workers: int = 32,
     ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
         self.engine = engine
-        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ogk-dns")
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ogk-dns-udp")
+        self._inflight = threading.BoundedSemaphore(max(max_workers * 2, 16))
         super().__init__(server_address, _DNSUDPHandler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        self._pool.submit(self._handle_in_worker, request, client_address)
+        if not self._inflight.acquire(blocking=False):
+            # Bo goi thua ngay lap tuc khi hang doi da day de tranh tran RAM do flood.
+            self.shutdown_request(request)
+            return
+        try:
+            self._pool.submit(self._handle_in_worker, request, client_address)
+        except RuntimeError:
+            self._inflight.release()
+            self.shutdown_request(request)
 
     def _handle_in_worker(self, request: Any, client_address: Any) -> None:
         try:
@@ -660,6 +697,7 @@ class _PooledDNSUDPServer(socketserver.UDPServer):
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(request)
+            self._inflight.release()
 
     def server_close(self) -> None:
         super().server_close()
@@ -675,8 +713,73 @@ class _DNSUDPHandler(socketserver.BaseRequestHandler):
             sock.sendto(response, self.client_address)
 
 
+class _PooledDNSTCPServer(socketserver.TCPServer):
+    """TCP/53 DNS Server (RFC 1035) ho tro goi tin lon va chong bypass bang DNS-over-TCP."""
+
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        engine: DNSFilterEngine,
+        max_workers: int = 16,
+    ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
+        self.engine = engine
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ogk-dns-tcp")
+        self._inflight = threading.BoundedSemaphore(max(max_workers * 2, 8))
+        super().__init__(server_address, _DNSTCPHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._inflight.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            self._pool.submit(self._handle_in_worker, request, client_address)
+        except RuntimeError:
+            self._inflight.release()
+            self.shutdown_request(request)
+
+    def _handle_in_worker(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self._inflight.release()
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _DNSTCPHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        conn: socket.socket = self.request
+        conn.settimeout(3.0)
+        hdr = conn.recv(2)
+        if len(hdr) < 2:
+            return
+        msg_len = struct.unpack("!H", hdr)[0]
+        if msg_len == 0 or msg_len > MAX_DNS_PACKET_BYTES:
+            return
+        chunks: list[bytes] = []
+        remaining = msg_len
+        while remaining > 0:
+            chunk = conn.recv(remaining)
+            if not chunk:
+                return
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        server: _PooledDNSTCPServer = self.server  # type: ignore[assignment]
+        response = server.engine.handle_dns_packet(b"".join(chunks))
+        if response:
+            conn.sendall(struct.pack("!H", len(response)) + response)
+
+
 class DNSProxyServer:
-    """May chu DNS Proxy UDP chay nen tai ``127.0.0.1:53`` (hoac cong tuy chon)."""
+    """May chu DNS Proxy UDP (+ tuy chon TCP/53 & IPv6) tai ``127.0.0.1:53``."""
 
     def __init__(
         self,
@@ -685,6 +788,7 @@ class DNSProxyServer:
         listen_host: str = "127.0.0.1",
         listen_port: int = 53,
         max_workers: int = 32,
+        enable_tcp: bool = False,
     ) -> None:
         # Chong vong lap DNS vo tan neu cau hinh nham upstream trung voi chinh proxy.
         if (
@@ -697,8 +801,11 @@ class DNSProxyServer:
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.max_workers = max_workers
+        self.enable_tcp = enable_tcp
         self._server: _PooledDNSUDPServer | None = None
+        self._tcp_server: _PooledDNSTCPServer | None = None
         self._thread: threading.Thread | None = None
+        self._tcp_thread: threading.Thread | None = None
 
     @property
     def bound_port(self) -> int:
@@ -712,7 +819,7 @@ class DNSProxyServer:
         return self._server is not None and self._thread is not None and self._thread.is_alive()
 
     def start(self) -> None:
-        """Khoi dong DNS Proxy tren luong nen daemon."""
+        """Khoi dong DNS Proxy UDP (va TCP neu bat) tren luong nen daemon."""
         if self.is_running:
             return
         self._server = _PooledDNSUDPServer(
@@ -723,27 +830,48 @@ class DNSProxyServer:
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             kwargs={"poll_interval": 0.2},
-            name="ogk-dnsproxy",
+            name="ogk-dnsproxy-udp",
             daemon=True,
         )
         self._thread.start()
+        if self.enable_tcp:
+            self._tcp_server = _PooledDNSTCPServer(
+                (self.listen_host, self.bound_port),
+                self.engine,
+                max_workers=max(8, self.max_workers // 2),
+            )
+            self._tcp_thread = threading.Thread(
+                target=self._tcp_server.serve_forever,
+                kwargs={"poll_interval": 0.2},
+                name="ogk-dnsproxy-tcp",
+                daemon=True,
+            )
+            self._tcp_thread.start()
         LOGGER.info(
-            "[L1][agent ] DNS Proxy listening on %s:%d (upstream=%s:%d)",
+            "[L1][agent ] DNS Proxy listening on %s:%d (udp=True, tcp=%s, upstream=%s:%d)",
             self.listen_host,
             self.bound_port,
+            self.enable_tcp,
             self.engine.upstream_host,
             self.engine.upstream_port,
         )
 
     def stop(self) -> None:
-        """Dung DNS Proxy sach se va giai phong cong UDP."""
+        """Dung DNS Proxy sach se va giai phong cong UDP/TCP."""
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+        if self._tcp_server is not None:
+            self._tcp_server.shutdown()
+            self._tcp_server.server_close()
+            self._tcp_server = None
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        if self._tcp_thread is not None:
+            self._tcp_thread.join(timeout=3.0)
+            self._tcp_thread = None
         LOGGER.info("[L1][agent ] DNS Proxy stopped")
 
     def __enter__(self) -> Self:

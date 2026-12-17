@@ -348,3 +348,79 @@ def test_hash_cache_lru_cap_oversized_skip_and_trailing_dot_name(tmp_path: Path)
     huge = tmp_path / "huge.exe"
     huge.write_bytes(b"X" * 2048)
     assert cache.get_sha256(huge) is None
+
+
+def _build_minimal_pe_bytes(section_payload: bytes) -> bytes:
+    """Tao tep PE toi thieu hop le (MZ + PE header + 1 section) de kiem thu PE overlay."""
+    import struct
+
+    dos = bytearray(64)
+    dos[0:2] = b"MZ"
+    e_lfanew = 64
+    struct.pack_into("<I", dos, 0x3C, e_lfanew)
+    pe_hdr = bytearray(24)
+    pe_hdr[0:4] = b"PE\x00\x00"
+    struct.pack_into("<H", pe_hdr, 6, 1)  # NumberOfSections = 1
+    struct.pack_into("<H", pe_hdr, 20, 0)  # SizeOfOptionalHeader = 0
+    sec_hdr = bytearray(40)
+    sec_hdr[0:5] = b".text"
+    raw_ptr = 64 + 24 + 40
+    struct.pack_into("<II", sec_hdr, 16, len(section_payload), raw_ptr)
+    return bytes(dos) + bytes(pe_hdr) + bytes(sec_hdr) + section_payload
+
+
+def test_pe_overlay_append_and_oversized_padding_still_blocked_and_flush_durations(
+    tmp_path: Path,
+) -> None:
+    """Chong noi 1 byte (hoac don rac vuot max_file_bytes) vao cuoi PE .exe & chot thoi luong."""
+    clean_pe = _build_minimal_pe_bytes(b"GAME-MACHINE-CODE-PAYLOAD" * 16)
+    original_hash = hashlib.sha256(clean_pe).hexdigest()
+
+    # Gia lap tre doi ten + noi 1 byte PE overlay -> SHA-256 toan tep thay doi.
+    overlay_1b = tmp_path / "hocbai_1b.exe"
+    overlay_1b.write_bytes(clean_pe + b"\x00")
+    assert hashlib.sha256(overlay_1b.read_bytes()).hexdigest() != original_hash
+
+    # Gia lap tre don rac vuot max_file_bytes=2048 de ne bam toan tep.
+    padded_big = tmp_path / "hocbai_padded.exe"
+    padded_big.write_bytes(clean_pe + (b"\x90" * 4096))
+
+    p1 = FakeProcess(pid=6001, name="hocbai_1b.exe", exe=str(overlay_1b))
+    p2 = FakeProcess(pid=6002, name="hocbai_padded.exe", exe=str(padded_big))
+    p_ok = FakeProcess(pid=6003, name="study.exe", exe=None)
+
+    mono = [100.0]
+    ctl = AppController(
+        device_id="dev_01",
+        policy=_make_policy(
+            app_rules={
+                "mode": "blocklist",
+                "items": [
+                    {
+                        "name": "game.exe",
+                        "sha256": original_hash,
+                        "reason": "Trò chơi đã chèn PE overlay",
+                    }
+                ],
+            }
+        ),
+        hash_cache=FileHashCache(max_file_bytes=2048),
+        process_iter_fn=lambda _attrs: [p1, p2, p_ok],
+        monotonic_fn=lambda: mono[0],
+        own_pids={0, 4},
+    )
+
+    res = ctl.scan_once()
+    assert p1.terminated is True
+    assert p2.terminated is True
+    assert not p_ok.terminated
+    assert len(res.blocked) == 2
+    assert all(b["matched_by"] == "pe_sha256" for b in res.blocked)
+
+    # Kiem tra flush_active_durations chot thoi luong app dang mo truoc khi tat may.
+    mono[0] += 120.0
+    flushed = ctl.flush_active_durations(clear_active=False)
+    assert len(flushed) == 1
+    assert flushed[0]["type"] == "app_stop"
+    assert flushed[0]["subject"] == "study.exe"
+    assert flushed[0]["duration_sec"] == 120

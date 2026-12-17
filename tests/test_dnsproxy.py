@@ -347,3 +347,48 @@ def test_dns_flood_qps_limit_oversized_packet_and_self_loop_guard() -> None:
     )
     with pytest.raises(ValueError):
         DNSProxyServer(loop_engine, listen_host="127.0.0.1", listen_port=5353)
+
+
+def test_safesearch_regional_precedence_over_allowed_and_tcp_dns_proxy() -> None:
+    """Kiem tra SafeSearch google.* khong bi allowed tat, DoH uu tien hon allowed, va TCP/53."""
+    import struct
+
+    engine = DNSFilterEngine(
+        device_id="dev_01",
+        policy=DNSPolicy.from_policy_dict(
+            {
+                "domain_rules": {
+                    "allowed": ["google.com", "dns.google"],
+                    "blocked": ["example-games.test"],
+                },
+                "safesearch": True,
+                "block_doh": True,
+            }
+        ),
+    )
+
+    # 1. Them google.com vao allowed KHONG tat SafeSearch; phu luon google.co.uk / images.google.com.
+    assert engine.evaluate_domain("www.google.com").action == "safesearch"
+    assert (
+        engine.evaluate_domain("www.google.co.uk").safesearch_target == "forcesafesearch.google.com"
+    )
+    assert (
+        engine.evaluate_domain("images.google.com").safesearch_target
+        == "forcesafesearch.google.com"
+    )
+    assert (
+        engine.evaluate_domain("search.brave.com").safesearch_target == "forcesafe.search.brave.com"
+    )
+
+    # 2. Them dns.google vao allowed KHONG tat chan DoH.
+    assert engine.evaluate_domain("dns.google").rule == "doh"
+
+    # 3. Kiem tra DNS over TCP (RFC 1035) chan dung NXDOMAIN.
+    with DNSProxyServer(engine, listen_host="127.0.0.1", listen_port=0, enable_tcp=True) as proxy:
+        pkt = DNSRecord.question("play.example-games.test", "A").pack()
+        with socket.create_connection(("127.0.0.1", proxy.bound_port), timeout=2.0) as tcp_sock:
+            tcp_sock.sendall(struct.pack("!H", len(pkt)) + pkt)
+            resp_len = struct.unpack("!H", tcp_sock.recv(2))[0]
+            raw_resp = tcp_sock.recv(resp_len)
+        parsed = DNSRecord.parse(raw_resp)
+        assert parsed.header.rcode == RCODE.NXDOMAIN

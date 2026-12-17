@@ -19,9 +19,12 @@ from agent.platform_win import (
     configure_service_recovery,
     dpapi_protect,
     dpapi_unprotect,
+    ensure_all_interfaces_loopback_dns,
     ensure_loopback_dns,
+    flush_dns_cache,
     get_device_fingerprint,
     is_tray_process_running,
+    is_workstation_locked,
     load_or_create_local_token,
     load_protected_secret,
     restore_interface_dns_dhcp,
@@ -160,10 +163,96 @@ def test_device_fingerprint_and_tray_process_detection() -> None:
     assert all(ch in "0123456789abcdef" for ch in fp1)
 
     fake_procs_running = [
-        SimpleNamespace(info={"name": "python.exe", "cmdline": ["python", "-m", "agent.tray"]})
+        SimpleNamespace(
+            info={"name": "python.exe", "exe": None, "cmdline": ["python", "-m", "agent.tray"]}
+        )
     ]
     fake_procs_absent = [
-        SimpleNamespace(info={"name": "explorer.exe", "cmdline": ["explorer.exe"]})
+        SimpleNamespace(info={"name": "explorer.exe", "exe": None, "cmdline": ["explorer.exe"]})
+    ]
+    fake_procs_spoofed_cmd = [
+        SimpleNamespace(
+            info={
+                "name": "cmd.exe",
+                "exe": r"C:\Windows\System32\cmd.exe",
+                "cmdline": ["cmd.exe", "/c", "echo", "agent.tray"],
+            }
+        ),
+        SimpleNamespace(
+            info={
+                "name": "ogk-tray.exe",
+                "exe": r"C:\Users\Minh\Desktop\ogk-tray.exe",
+                "cmdline": [],
+            }
+        ),
     ]
     assert is_tray_process_running(lambda _attrs: fake_procs_running) is True
     assert is_tray_process_running(lambda _attrs: fake_procs_absent) is False
+    assert is_tray_process_running(lambda _attrs: fake_procs_spoofed_cmd) is False
+
+
+def test_spoofed_logonui_cannot_fake_lock_and_ipv6_multi_interface_dns() -> None:
+    """Chong gia mao LogonUI.exe de dong bang dem gio & bao ve da card mang + IPv6."""
+    # 1. Gia mao LogonUI.exe o thu muc nguoi dung hoac sai user SYSTEM -> KHONG bi lua.
+    spoof_procs = [
+        SimpleNamespace(
+            info={
+                "name": "LogonUI.exe",
+                "exe": r"C:\Users\Minh\Desktop\LogonUI.exe",
+                "username": r"PC\Minh",
+            }
+        )
+    ]
+    assert (
+        is_workstation_locked(
+            process_iter_fn=lambda _attrs: spoof_procs,
+            wts_lock_query_fn=lambda _sid: None,
+            active_session_fn=lambda: 1,
+        )
+        is False
+    )
+
+    # 2. LogonUI.exe that trong System32 chay duoi NT AUTHORITY\SYSTEM -> True.
+    real_logonui = [
+        SimpleNamespace(
+            info={
+                "name": "LogonUI.exe",
+                "exe": r"C:\Windows\System32\LogonUI.exe",
+                "username": r"NT AUTHORITY\SYSTEM",
+            }
+        )
+    ]
+    assert (
+        is_workstation_locked(
+            process_iter_fn=lambda _attrs: real_logonui,
+            wts_lock_query_fn=lambda _sid: None,
+            active_session_fn=lambda: 1,
+        )
+        is True
+    )
+
+    # 3. WTSQuerySessionInformation bao LOCK -> True ngay lap tuc.
+    assert (
+        is_workstation_locked(
+            process_iter_fn=lambda _attrs: [],
+            wts_lock_query_fn=lambda _sid: True,
+            active_session_fn=lambda: 1,
+        )
+        is True
+    )
+
+    # 4. Da card mang + IPv6 + flush DNS cache.
+    cmds: list[list[str]] = []
+
+    def fake_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        cmd = list(args)
+        cmds.append(cmd)
+        if "show" in cmd:
+            return _ok_result(stdout="Statically Configured DNS Servers: 8.8.8.8\n")
+        return _ok_result()
+
+    res = ensure_all_interfaces_loopback_dns(["Wi-Fi", "Ethernet"], runner=fake_runner)
+    assert res == {"Wi-Fi": True, "Ethernet": True}
+    assert any("ipv6" in c and "::1" in c for c in cmds)
+    assert flush_dns_cache(runner=fake_runner) is True
+    assert cmds[-1] == ["ipconfig", "/flushdns"]

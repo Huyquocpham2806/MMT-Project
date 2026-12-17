@@ -381,3 +381,62 @@ def test_slow_repeated_clock_rollbacks_and_cross_reboot_high_water_mark() -> Non
     assert tk_after_reboot.used_sec_today == 3000  # Khong he bi reset ve 0!
     assert tk_after_reboot.remaining_sec() == pytest.approx(600.0)
     _assert_valid_events([rollback_ev])
+
+
+def test_pinned_timezone_bounded_unlock_and_offline_forward_jump_defense() -> None:
+    """Chong doi mui gio Windows, unlock khong vo han, reboot reset offline & tua tien BIOS +1 ngay."""
+    # 1. Mui gio ghim trong Policy (Asia/Ho_Chi_Minh = UTC+7): 14:05 UTC = 21:05 VN -> ngoai lich!
+    clock = FakeClock(datetime(2026, 11, 16, 14, 5, 0, tzinfo=UTC))
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(
+            daily_quota_min={"weekday": 60, "weekend": 120},
+            timezone="Asia/Ho_Chi_Minh",
+            offline={"mode": "fail_closed", "after_days": 3},
+        ),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+    )
+    clock.advance(1)
+    assert tk.tick().state == "locked"
+
+    # 2. Lenh unlock chi mo tam 10 phut -> sau 10 phut tu khoa lai theo lich 7x48.
+    tk.apply_command("unlock", minutes=10, set_by="Mẹ")
+    clock.advance(5 * 60)
+    assert tk.tick().state == "active"
+    clock.advance(6 * 60)  # vuot 10 phut unlock
+    assert tk.tick().state == "locked"
+
+    # 3. Tua TIEN dong ho BIOS +2 ngay (sang Thu 4) khi offline -> bi chan reset quota!
+    saved = tk.export_state()
+    assert saved["used_sec_today"] >= 300
+    forward_clock = FakeClock(datetime(2026, 11, 18, 1, 0, 0, tzinfo=UTC))
+    tk_fwd = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(
+            daily_quota_min={"weekday": 60, "weekend": 120},
+            offline={"mode": "fail_closed", "after_days": 3},
+        ),
+        monotonic_fn=lambda: forward_clock.mono,
+        wall_clock_fn=lambda: forward_clock.wall,
+        local_tz=VN_TZ,
+    )
+    fwd_ev = tk_fwd.restore_state(saved)
+    assert fwd_ev is not None and fwd_ev["subject"] == "clock_tamper"
+    assert tk_fwd.used_sec_today >= 300  # Khong reset ve 0 khi tua tien BIOS!
+
+    # 4. Khoi dong lai may khong reset bo dem offline 3 ngay (fail_closed).
+    saved_old = dict(saved)
+    saved_old["last_server_sync_utc"] = "2026-11-10T01:00:00Z"  # cach 6 ngay > 3 ngay
+    tk_offline = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(
+            daily_quota_min={"weekday": 60, "weekend": 120},
+            offline={"mode": "fail_closed", "after_days": 3},
+        ),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: datetime(2026, 11, 16, 1, 0, 0, tzinfo=UTC),
+        local_tz=VN_TZ,
+    )
+    tk_offline.restore_state(saved_old)
+    assert tk_offline.tick().state == "locked"

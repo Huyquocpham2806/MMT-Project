@@ -241,7 +241,8 @@ def test_local_ipc_http_endpoints_auth_and_tray_compatibility(tmp_path: Path) ->
         assert status_body["state"] == "active"
         assert status_body["remaining_min"] == pytest.approx(90.0)
 
-        # 3. POST /idle bang X-OGK-Local-Token (dung CONTRACT.md v1.0).
+        # 3. POST /idle bang X-OGK-Local-Token (dung CONTRACT.md v1.0, dung thoi gian thuc troi qua).
+        now_mono[0] += 320.0
         code_idle, idle_body = _http_json(
             f"{base_url}/idle",
             method="POST",
@@ -369,17 +370,21 @@ def test_sync_heartbeat_urgent_commands_and_purge_flow(tmp_path: Path) -> None:
     assert sync_mock.store.count_queued_events() == 0
 
 
-def test_nt1_agent_stops_when_tray_ui_is_missing_or_invisible(tmp_path: Path) -> None:
-    """Rang buoc cung #2 (NT1): khong che do an — Tray khong hien thi la Agent tu dung."""
+def test_nt1_agent_relaunches_tray_and_only_stops_when_ui_genuinely_unavailable(
+    tmp_path: Path,
+) -> None:
+    """Chong cong tac tu huy NT1: tu khoi chay lai Tray; chi dung khi he thong khong mo duoc UI."""
     mono = [100.0]
-    user_logged_in = [False]
+    user_logged_in = [True]
     tray_running = [False]
+    relaunch_calls = [0]
 
-    core = OGKAgentCore(
+    # Truong hop 1: Tre tat Tray (hoac gui tray_visible=False) nhung Service khoi chay lai duoc -> KHONG dung!
+    core_recover = OGKAgentCore(
         AgentConfig(
             device_id="dev_01",
-            data_dir=tmp_path,
-            local_token="tok-nt1-test",
+            data_dir=tmp_path / "recover",
+            local_token="tok-nt1-recover",
             enable_ipc=False,
             enable_dns_proxy=False,
             enforce_tray_presence=True,
@@ -388,32 +393,40 @@ def test_nt1_agent_stops_when_tray_ui_is_missing_or_invisible(tmp_path: Path) ->
         monotonic_fn=lambda: mono[0],
         is_user_logged_in_fn=lambda: user_logged_in[0],
         is_tray_running_fn=lambda: tray_running[0],
+        launch_tray_fn=lambda: (relaunch_calls.__setitem__(0, relaunch_calls[0] + 1) or True),
     )
+    core_recover.report_idle(0.0, tray_visible=False)
+    assert relaunch_calls[0] == 1
+    assert core_recover.stop_reason == ""
+    assert core_recover.wait_until_stopped(timeout=0.05) is False
 
-    # Chua co nguoi dung dang nhap -> Agent van chay binh thuong.
-    assert core.check_tray_transparency() is True
-
-    # Nguoi dung dang nhap nhung khong thay Tray UI -> sau 10s phai tu dung.
-    user_logged_in[0] = True
-    assert core.check_tray_transparency() is True
-    mono[0] += 10.5
-    assert core.check_tray_transparency() is False
-    assert core.stop_reason == "tray_missing"
-
-    # Truong hop Tray bao cao tray_visible=False -> dung ngay lap tuc.
-    core2 = OGKAgentCore(
+    # Truong hop 2: He thong that su khong khoi tao duoc Tray UI -> sau grace phai tu dung (NT1).
+    relaunch_fail_calls = [0]
+    core_fail = OGKAgentCore(
         AgentConfig(
             device_id="dev_01",
-            data_dir=tmp_path / "c2",
-            local_token="tok-nt1-test-2",
+            data_dir=tmp_path / "fail",
+            local_token="tok-nt1-fail",
             enable_ipc=False,
             enable_dns_proxy=False,
             enforce_tray_presence=True,
-        )
+            tray_grace_sec=10.0,
+            tray_relaunch_max_attempts=2,
+        ),
+        monotonic_fn=lambda: mono[0],
+        is_user_logged_in_fn=lambda: user_logged_in[0],
+        is_tray_running_fn=lambda: False,
+        launch_tray_fn=lambda: (
+            relaunch_fail_calls.__setitem__(0, relaunch_fail_calls[0] + 1) and False
+        ),
     )
-    core2.report_idle(0.0, tray_visible=False)
-    assert core2.stop_reason == "tray_invisible"
-    assert core2.wait_until_stopped(timeout=0.1) is True
+    assert core_fail.check_tray_transparency() is True
+    mono[0] += 6.0
+    assert core_fail.check_tray_transparency() is True
+    mono[0] += 5.0  # tong 11s >= 10s
+    assert core_fail.check_tray_transparency() is False
+    assert relaunch_fail_calls[0] == 2
+    assert core_fail.stop_reason == "tray_unavailable"
 
 
 def test_full_agent_lifecycle_dns_block_propagates_to_ipc_status_and_event_queue(
@@ -601,11 +614,12 @@ def test_anti_rollback_command_replay_queue_cap_idle_clamp_and_ipc_rate_limit(
     core.handle_command({"id": "cmd_dup_01", "cmd": "add_time", "minutes": 15})
     assert core.timekeeper.remaining_sec() == pytest.approx(rem_before + 900.0)
 
-    # 3. Gia mao POST /idle nhay coc tu 0s -> 9999s trong 1s bi kep xuong <= 6s.
-    assert core.report_idle(0.0) == pytest.approx(0.0)
+    # 3. Gia mao POST /idle lan dau (9999s) va spam 50 lan trong 1 giay -> KHONG vuot duoc 3s!
+    assert core.report_idle(9999.0) == pytest.approx(2.0)
     mono[0] += 1.0
-    clamped = core.report_idle(9999.0)
-    assert clamped == pytest.approx(6.0)
+    for _ in range(50):
+        clamped = core.report_idle(9999.0)
+    assert clamped == pytest.approx(3.0)
 
     # 4. Hang doi SQLite bi gioi han FIFO (khong vuot max_queue_size=10 chong tran o cung).
     for idx in range(25):

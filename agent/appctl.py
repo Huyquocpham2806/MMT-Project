@@ -18,6 +18,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import struct
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -158,11 +160,69 @@ def _normalize_sha256(value: str) -> str:
     return cleaned
 
 
+def _pe_declared_image_end(path: Path) -> int | None:
+    """Doc bang section cua tep PE (.exe) de tinh kich thuoc thuc khong bao gom PE overlay.
+
+    Ly do bao mat: Ke tan cong co the sao chep ``game.exe`` -> ``hocbai.exe`` va noi them
+    1 byte (hoac 300 MiB rac) vao cuoi tep (PE Overlay) de lam doi SHA-256 toan tep ma
+    Windows PE loader van chay binh thuong. Tinh ``max(PointerToRawData + SizeOfRawData)``
+    cho phep bam rieng phan ma thuc thi goc va bo qua overlay.
+    """
+    try:
+        with path.open("rb") as handle:
+            dos = handle.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+            if e_lfanew < 64 or e_lfanew > 16 * 1024 * 1024:
+                return None
+            handle.seek(e_lfanew)
+            pe_hdr = handle.read(24)
+            if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+                return None
+            num_sections = struct.unpack_from("<H", pe_hdr, 6)[0]
+            size_opt = struct.unpack_from("<H", pe_hdr, 20)[0]
+            if num_sections == 0 or num_sections > 96 or size_opt > 65536:
+                return None
+            sec_table_offset = e_lfanew + 24 + size_opt
+            handle.seek(sec_table_offset)
+            sec_data = handle.read(num_sections * 40)
+            if len(sec_data) < num_sections * 40:
+                return None
+            pe_end = sec_table_offset + num_sections * 40
+            for idx in range(num_sections):
+                raw_size, raw_ptr = struct.unpack_from("<II", sec_data, idx * 40 + 16)
+                if raw_size > 0 and raw_ptr > 0:
+                    pe_end = max(pe_end, raw_ptr + raw_size)
+            return pe_end
+    except OSError:
+        return None
+
+
+def get_pe_original_filename(exe_path: str | Path | None) -> str:
+    """Doc truong ``OriginalFilename`` trong PE VersionInfo tren Windows (chong doi ten + overlay)."""
+    if not exe_path or sys.platform != "win32":
+        return ""
+    try:
+        import win32api  # type: ignore[import-untyped]
+
+        translations = win32api.GetFileVersionInfo(str(exe_path), r"\VarFileInfo\Translation")
+        if not translations:
+            return ""
+        lang, codepage = translations[0]
+        key = rf"\StringFileInfo\{lang:04X}{codepage:04X}\OriginalFilename"
+        orig = win32api.GetFileVersionInfo(str(exe_path), key)
+        return sanitize_app_name(str(orig or ""))
+    except Exception:  # noqa: BLE001 - khong phai moi .exe deu co VersionInfo
+        return ""
+
+
 class FileHashCache:
-    """Bo dem ma bam SHA-256 gioi han LRU theo khoa ``(duong_dan, mtime_ns, kich_thuoc)``.
+    """Bo dem ma bam SHA-256 (toan tep + PE khong overlay) gioi han LRU.
 
     Ly do bao mat & chong DoS:
-    - Bam SHA-256 tep ``.exe`` giup nhan dien chinh xac ung dung du tre doi ten tep.
+    - Bam SHA-256 tep ``.exe`` va phan PE khong overlay giup nhan dien ung dung du tre
+      doi ten tep VA noi them 1 byte (hoac don 300 MiB rac) vao cuoi tep.
     - Gioi han ``max_entries`` (LRU) tranh tran RAM khi sinh hang nghin tep tam (CWE-770).
     - Gioi han ``max_file_bytes`` (mac dinh 256 MiB) tranh treo vong quet voi tep khong lo.
     """
@@ -179,8 +239,18 @@ class FileHashCache:
         self._max_file_bytes = max(1024, max_file_bytes)
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+        self._pe_cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+        self._orig_name_cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
         self.hits: int = 0
         self.misses: int = 0
+
+    def _put_lru(
+        self, store: OrderedDict[tuple[str, int, int], str], key: tuple[str, int, int], val: str
+    ) -> None:
+        store[key] = val
+        store.move_to_end(key)
+        while len(store) > self._max_entries:
+            store.popitem(last=False)
 
     def get_sha256(self, exe_path: str | Path | None) -> str | None:
         """Tra ve SHA-256 lowercase 64 ky tu cua tep thuc thi, hoac None neu khong doc duoc."""
@@ -193,7 +263,7 @@ class FileHashCache:
             return None
         if st.st_size > self._max_file_bytes:
             LOGGER.warning(
-                "[L3][agent ] Skipping SHA-256 for oversized binary (%d bytes): %s",
+                "[L3][agent ] Skipping full-file SHA-256 for oversized binary (%d bytes): %s",
                 st.st_size,
                 path.name,
             )
@@ -217,17 +287,77 @@ class FileHashCache:
 
         result = digest.hexdigest().lower()
         with self._lock:
-            self._cache[key] = result
-            self._cache.move_to_end(key)
-            while len(self._cache) > self._max_entries:
-                self._cache.popitem(last=False)
+            self._put_lru(self._cache, key, result)
             self.misses += 1
         return result
+
+    def get_pe_image_sha256(self, exe_path: str | Path | None) -> str | None:
+        """Tra ve SHA-256 cua phan PE khong bao gom PE overlay (chong noi 1 byte / don rac)."""
+        if not exe_path:
+            return None
+        path = Path(exe_path)
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+
+        key = (os.path.normcase(str(path)), st.st_mtime_ns, st.st_size)
+        with self._lock:
+            cached = self._pe_cache.get(key)
+            if cached is not None:
+                self._pe_cache.move_to_end(key)
+                return cached or None
+
+        pe_end = _pe_declared_image_end(path)
+        if pe_end is None or pe_end > st.st_size or pe_end > self._max_file_bytes:
+            with self._lock:
+                self._put_lru(self._pe_cache, key, "")
+            return None
+
+        digest = hashlib.sha256()
+        remaining = pe_end
+        try:
+            with path.open("rb") as handle:
+                while remaining > 0:
+                    chunk = handle.read(min(self._chunk_size, remaining))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+        except OSError:
+            return None
+
+        result = digest.hexdigest().lower()
+        with self._lock:
+            self._put_lru(self._pe_cache, key, result)
+        return result
+
+    def get_original_filename(self, exe_path: str | Path | None) -> str:
+        """Doc va cache ``OriginalFilename`` trong PE VersionInfo."""
+        if not exe_path:
+            return ""
+        path = Path(exe_path)
+        try:
+            st = path.stat()
+        except OSError:
+            return ""
+        key = (os.path.normcase(str(path)), st.st_mtime_ns, st.st_size)
+        with self._lock:
+            cached = self._orig_name_cache.get(key)
+            if cached is not None:
+                self._orig_name_cache.move_to_end(key)
+                return cached
+        orig = get_pe_original_filename(path)
+        with self._lock:
+            self._put_lru(self._orig_name_cache, key, orig)
+        return orig
 
     def clear(self) -> None:
         """Xoa toan bo bo dem hash."""
         with self._lock:
             self._cache.clear()
+            self._pe_cache.clear()
+            self._orig_name_cache.clear()
 
 
 @dataclass(frozen=True)
@@ -385,17 +515,18 @@ class AppController:
         if not exe_path:
             return True
         if normalized in OGK_PROCESS_NAMES:
-            ogk_root = os.path.normcase(os.path.normpath(str(Path(__file__).resolve().parents[1])))
+            # Chi tin cay thu muc cai dat chi Admin/SYSTEM ghi duoc (%ProgramFiles%\OGK).
             prog_ogk = os.path.normcase(
                 os.path.normpath(
                     os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "OGK")
                 )
             )
-            parent_dir = os.path.dirname(os.path.normcase(os.path.normpath(str(exe_path))))
-            return any(
-                parent_dir == root or parent_dir.startswith(root + os.sep)
-                for root in (ogk_root, prog_ogk)
-            )
+            try:
+                resolved = str(Path(exe_path).resolve(strict=False))
+            except OSError:
+                resolved = str(exe_path)
+            parent_dir = os.path.dirname(os.path.normcase(os.path.normpath(resolved)))
+            return parent_dir == prog_ogk or parent_dir.startswith(prog_ogk + os.sep)
         return _is_in_trusted_system_location(normalized, exe_path)
 
     def _make_event(
@@ -442,7 +573,7 @@ class AppController:
             if not policy.items:
                 return False, "", ""
 
-            # 1. Kiem tra theo ma bam SHA-256 truoc (phat hien ca khi doi ten tep .exe).
+            # 1. Kiem tra theo ma bam SHA-256 (toan tep + PE khong overlay de chong noi 1 byte).
             hash_rules = [rule for rule in policy.items if rule.sha256]
             if hash_rules:
                 proc_hash = (
@@ -450,15 +581,24 @@ class AppController:
                     if sha256_override
                     else self.hash_cache.get_sha256(exe_path)
                 )
-                if proc_hash:
-                    for rule in hash_rules:
-                        if proc_hash == rule.sha256:
-                            return True, rule.reason, "sha256"
+                pe_hash = None if sha256_override else self.hash_cache.get_pe_image_sha256(exe_path)
+                for rule in hash_rules:
+                    if proc_hash and proc_hash == rule.sha256:
+                        return True, rule.reason, "sha256"
+                    if pe_hash and pe_hash == rule.sha256:
+                        return True, rule.reason, "pe_sha256"
 
-            # 2. Kiem tra theo ten tien trinh chuan hoa.
+            # 2. Kiem tra theo ten tien trinh chuan hoa va PE OriginalFilename.
             for rule in policy.items:
                 if rule.name and app_name == rule.name:
                     return True, rule.reason, "name"
+
+            if exe_path and any(rule.name for rule in policy.items):
+                orig_name = self.hash_cache.get_original_filename(exe_path)
+                if orig_name:
+                    for rule in policy.items:
+                        if rule.name and orig_name == rule.name:
+                            return True, rule.reason, "pe_metadata"
 
             return False, "", ""
 
@@ -589,3 +729,24 @@ class AppController:
             events=events,
             last_block=latest_block,
         )
+
+    def flush_active_durations(self, *, clear_active: bool = False) -> list[dict[str, Any]]:
+        """Chot thoi luong ``app_stop`` cho cac ung dung dang mo (chong mat so lieu khi tat nong).
+
+        Neu ``clear_active=False`` (checkpoint dinh ky), dat lai moc bat dau ve ``now_mono``
+        de khong bi dem trung o lan chot ke tiep.
+        """
+        now_mono = self._monotonic_fn()
+        events: list[dict[str, Any]] = []
+        with self._lock:
+            policy = self._policy
+            for app_name in sorted(self._active_app_start_mono):
+                start_mono = self._active_app_start_mono[app_name]
+                duration_sec = max(0, round(now_mono - start_mono))
+                if duration_sec > 0:
+                    events.append(self._make_event("app_stop", app_name, duration_sec, policy))
+                if not clear_active:
+                    self._active_app_start_mono[app_name] = now_mono
+            if clear_active:
+                self._active_app_start_mono.clear()
+        return events
