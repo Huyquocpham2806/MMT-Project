@@ -28,8 +28,14 @@ export function validateReport(report) {
           (domains ? !safeDomain(row.subject) : !/^[\w .-]+\.exe$/i.test(row.subject))) {
         throw new Error('Báo cáo chứa tên ứng dụng/tên miền không hợp lệ; không hiển thị URL');
       }
+      if (domains && row.count !== undefined) {
+        if (!Number.isSafeInteger(row.count) || row.count < 0) {
+          throw new Error('Số lượt tên miền không hợp lệ');
+        }
+        return { subject: row.subject, count: row.count };
+      }
       return { subject: row.subject, durationSec: seconds(row.durationSec) };
-    }).sort((a, b) => b.durationSec - a.durationSec).slice(0, 10);
+    }).sort((a, b) => (b.count ?? b.durationSec) - (a.count ?? a.durationSec)).slice(0, 10);
   };
   if (!Array.isArray(report.buckets)) throw new Error('Thiếu các mốc thời gian');
   return {

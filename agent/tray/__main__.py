@@ -6,13 +6,15 @@ import logging
 import os
 import queue
 import threading
+from collections.abc import Callable
+from http.client import HTTPException
 from typing import Protocol
 
 from agent.tray.l3 import (
-    PRIVACY,
     Countdown,
     LocalClient,
     block_explanation,
+    fetch_transparency_text,
     idle_seconds,
     lock_workstation,
 )
@@ -40,6 +42,15 @@ def show_welcome() -> None:
     root.mainloop()
 
 
+def poll_once(client: LocalClient, idle_fn: Callable[[], float] = idle_seconds) -> dict:
+    """Upload real idle seconds to POST /idle, then fetch GET /status."""
+    try:
+        client.report_idle(idle_fn())
+    except (OSError, ValueError, HTTPException):
+        LOGGER.warning("[L3][agent] Idle report unavailable")
+    return client.status()
+
+
 def show_session(icon: TrayIcon) -> None:
     """Keep Tk on one thread; HTTP polling never blocks its event loop."""
     import tkinter as tk
@@ -51,10 +62,38 @@ def show_session(icon: TrayIcon) -> None:
     tk.Label(root, text=WELCOME, wraplength=360, padx=20, pady=12).pack()
     text = tk.StringVar(value="Đang kết nối dịch vụ OGK…")
     tk.Label(root, textvariable=text, wraplength=360, padx=20, pady=12).pack()
+    transparency_busy = False
+
+    def open_transparency() -> None:
+        nonlocal transparency_busy
+        if transparency_busy:
+            return
+        transparency_busy = True
+        info_results: queue.Queue[str] = queue.Queue(maxsize=1)
+
+        def worker() -> None:
+            info_results.put(fetch_transparency_text())
+
+        def present() -> None:
+            nonlocal transparency_busy
+            if not root.winfo_exists():
+                transparency_busy = False
+                return
+            try:
+                content = info_results.get_nowait()
+            except queue.Empty:
+                root.after(100, present)
+                return
+            transparency_busy = False
+            messagebox.showinfo("OGK ghi nhận gì?", content, parent=root)
+
+        threading.Thread(target=worker, daemon=True).start()
+        root.after(100, present)
+
     tk.Button(
         root,
         text="Ứng dụng này ghi nhận gì về em",
-        command=lambda: messagebox.showinfo("OGK ghi nhận gì?", PRIVACY, parent=root),
+        command=open_transparency,
     ).pack(pady=12)
     countdown = Countdown()
     results: queue.Queue = queue.Queue(maxsize=1)
@@ -67,9 +106,7 @@ def show_session(icon: TrayIcon) -> None:
             client = LocalClient(os.environ.get("OGK_LOCAL_TOKEN", ""))
             while not stopped.is_set():
                 try:
-                    status = client.status()
-                    # Idle is measured locally only: CONTRACT has no upload field yet.
-                    idle_seconds()
+                    status = poll_once(client)
                     results.put(status)
                 # L3 polling boundary: avoid logging tokens or child data.
                 except Exception:  # noqa: BLE001

@@ -49,10 +49,12 @@
           </form>
           <form id="register-form">
             <h3>Tạo tài khoản</h3>
+            <label for="register-name">Tên hiển thị (ví dụ: Mẹ, Bố)</label>
+            <input id="register-name" name="display_name" maxlength="100" autocomplete="name" required>
             <label for="register-email">Email</label>
             <input id="register-email" name="email" type="email" autocomplete="username" required>
-            <label for="register-password">Mật khẩu</label>
-            <input id="register-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+            <label for="register-password">Mật khẩu (tối thiểu 10 ký tự)</label>
+            <input id="register-password" name="password" type="password" autocomplete="new-password" minlength="10" required>
             <button type="submit" class="secondary">Đăng ký</button>
           </form>
         </div>

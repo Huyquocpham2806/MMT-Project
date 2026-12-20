@@ -51,12 +51,28 @@ test('request row renders text and agree/reject posts only through injected conf
   ]);
 });
 
-test('production response encoder blocks guessed wire body; POST is not sent', async () => {
-  const { encodeResponse } = await import('../dashboard/integration.mjs');
-  const { app, calls, $ } = await setup({ encode: encodeResponse });
+test('production response encoder outputs CONTRACT v1.0 payload and rejects invalid input', async () => {
+  const { encodeResponse, decodeRequests } = await import('../dashboard/integration.mjs');
+  const { app, calls } = await setup({ encode: encodeResponse });
   await app.respond(fixture()[0], true, 'Con học tiếp nhé');
-  assert.equal(calls.filter(c => c.method === 'POST').length, 0);
-  assert.match($('command-status').textContent, /Huy chốt body/);
+  await app.respond(fixture()[0], false, 'Nghỉ ngơi nhé');
+  const posts = calls.filter(c => c.method === 'POST');
+  assert.deepEqual(posts.map(c => c.body), [
+    { decision: 'approved', minutes: 15, reply: 'Con học tiếp nhé' },
+    { decision: 'rejected', reply: 'Nghỉ ngơi nhé' },
+  ]);
+  assert.throws(() => encodeResponse({ approved: 'yes', note: '' }));
+  assert.throws(() => encodeResponse({ approved: true, note: 'https://bad.test' }));
+
+  const decoded = decodeRequests({
+    requests: [
+      { id: 'req_1', kind: 'more_time', subject: 'screen_time', note: 'Em làm bài', status: 'pending' },
+      { id: 'req_2', kind: 'unblock', subject: 'example.test', note: 'Trang học', status: 'approved' },
+    ],
+  });
+  assert.deepEqual(decoded, [
+    { id: 'req_1', kind: 'more_time', subject: '', note: 'Em làm bài' },
+  ]);
 });
 
 test('child view has no parent controls and cannot send commands or responses', async () => {

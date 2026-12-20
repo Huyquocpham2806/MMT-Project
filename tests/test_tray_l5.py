@@ -57,6 +57,7 @@ def test_post_to_local_service_reuses_bearer_and_utf8_json() -> None:
     assert request.full_url == "http://127.0.0.1:47800/request"
     assert request.method == "POST"
     assert request.get_header("Authorization") == "Bearer test-only-token"
+    assert request.get_header("X-ogk-local-token") == "test-only-token"
     assert json.loads(request.data.decode("utf-8")) == payload
 
 

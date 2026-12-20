@@ -59,9 +59,21 @@
       </div>
     </form>
   </section>
+  <section id="child-token-panel" class="panel" hidden>
+    <h2>Xác thực chế độ chỉ-đọc của em</h2>
+    <p class="notice">Màn hình của em dùng mã xem chỉ-đọc riêng, không dùng phiên đăng nhập của phụ huynh. Nếu dùng chung trình duyệt, phụ huynh hãy đăng xuất tài khoản quản trị trước.</p>
+    <form id="child-token-form" class="inline-form">
+      <div>
+        <label for="child-token-input">Mã xem chỉ-đọc của thiết bị trẻ</label>
+        <input id="child-token-input" name="child_token" type="password" autocomplete="off" required>
+      </div>
+      <button type="submit">Mở nhật ký</button>
+    </form>
+  </section>
   <section class="panel"><h2>Ai đã thay đổi luật?</h2>
     <p>Em và phụ huynh đều được xem các thay đổi.</p>
     <p><a id="child-audit-link" hidden>Em xem nhật ký của mình →</a></p>
+    <p class="field-help parent-only">Lưu ý bảo mật: Hãy mở liên kết màn hình trẻ trên thiết bị của trẻ hoặc đăng xuất tài khoản phụ huynh trước khi giao trình duyệt cho trẻ.</p>
     <button id="audit-refresh" type="button" disabled>Tải nhật ký</button>
     <div id="audit" aria-live="polite"></div>
   </section>

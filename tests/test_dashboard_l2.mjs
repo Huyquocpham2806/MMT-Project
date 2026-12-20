@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { buildPolicy, domains, paint, categories } from '../dashboard/policy-model.mjs';
-import { createApi } from '../dashboard/api.mjs';
+import { createApi, createChildApi, extractSafeChildToken } from '../dashboard/api.mjs';
+import { decodeChildren, decodeAudit } from '../dashboard/integration.mjs';
 
 const schedule = () => Array.from({ length: 7 }, () => Array(48).fill(1));
 const values = () => ({ child_id: 'ch_01', set_by: 'Mẹ', weekday: '90', weekend: '120',
@@ -65,11 +66,15 @@ function element() {
     setAttribute() {}, addEventListener(type, fn) { this.listeners[type] = fn; }, reset() {},
   };
 }
-async function startPage(search = '', cookie = 'csrf_token=test-local') {
-  const elements = new Map(); const calls = [];
+async function startPage(search = '', cookie = 'csrf_token=test-local', {
+  hash = '', contractEnvelopes = false, meCsrf = '', childAuthRequired = false,
+} = {}) {
+  const elements = new Map(); const calls = []; const replacedUrls = [];
   const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
   const context = {
-    categories, paint, buildPolicy, URLSearchParams, location: { search },
+    categories, paint, buildPolicy, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
+    URLSearchParams, location: { search, hash, pathname: '/policy.html' },
+    history: { replaceState(_state, _title, url) { replacedUrls.push(url); } },
     document: {
       cookie, querySelector: () => null,
       getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
@@ -83,16 +88,32 @@ async function startPage(search = '', cookie = 'csrf_token=test-local') {
     },
     fetch: async (path, options) => {
       calls.push({ path, options });
-      const data = path === '/children' ? [{ child_id: 'ch_01', name: 'An' }] :
-        path.endsWith('/audit') ? [{ who: '<script>alert(1)</script>', at: '2026-11-21T00:00:00Z', ip: '127.0.0.1', old: {}, new: { safesearch: true } }] : null;
-      return { ok: true, status: data ? 200 : 204, json: async () => data };
+      if (path === '/auth/me') {
+        return meCsrf
+          ? { ok: true, status: 200, json: async () => ({ csrf_token: meCsrf }) }
+          : { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (path.startsWith('/child-view/') && childAuthRequired && options.headers?.Authorization !== 'Bearer child-read-token') {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (path === '/children') {
+        const list = [{ child_id: 'ch_01', name: 'An' }];
+        return { ok: true, status: 200, json: async () => (contractEnvelopes ? { children: list } : list) };
+      }
+      if (path.endsWith('/audit')) {
+        const items = contractEnvelopes
+          ? [{ who: 'Mẹ', action: 'policy_updated', at: '2026-11-21T00:00:00Z', ip: '127.0.0.1', old_val: 'v1', new_val: 'v2' }]
+          : [{ who: '<script>alert(1)</script>', at: '2026-11-21T00:00:00Z', ip: '127.0.0.1', old: {}, new: { safesearch: true } }];
+        return { ok: true, status: 200, json: async () => (contractEnvelopes ? { items } : items) };
+      }
+      return { ok: true, status: 204, json: async () => null };
     },
     console: { info() {} },
   };
   context.api = createApi({ fetcher: context.fetch, document: context.document });
   runInNewContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
-  return { elements, calls };
+  return { elements, calls, replacedUrls };
 }
 test('parent page submits contract route with CSRF and renders audit as text', async () => {
   const { elements, calls } = await startPage();
@@ -110,8 +131,40 @@ test('missing CSRF prevents policy writes', async () => {
   assert.equal(calls.some(call => call.options.method === 'PUT'), false);
   assert.match(elements.get('status').textContent, /CSRF/);
 });
-test('child view only requests the paired child audit route and hides editing', async () => {
-  const { elements, calls } = await startPage('?view=child&child_id=ch_01');
+test('parent policy page hydrates CSRF via /auth/me and decodes CONTRACT v1.0 children/audit envelopes', async () => {
+  const { elements, calls } = await startPage('', '', { contractEnvelopes: true, meCsrf: 'server-me-csrf' });
+  const entryTexts = elements.get('audit').children[0].children.map(p => p.textContent);
+  assert.ok(entryTexts.includes('Hành động: policy_updated'));
+  assert.ok(entryTexts.includes('Trước: v1'));
+  assert.ok(entryTexts.includes('Sau: v2'));
+  await elements.get('policy-form').listeners.submit({ preventDefault() {}, currentTarget: {} });
+  const write = calls.find(call => call.options.method === 'PUT');
+  assert.equal(write.options.headers['X-CSRF-Token'], 'server-me-csrf');
+});
+test('child view only requests the paired child audit route, omits parent cookies, and hides editing', async () => {
+  const { elements, calls, replacedUrls } = await startPage(
+    '?view=child&child_id=ch_01',
+    'csrf_token=parent-cookie',
+    { hash: '#child_token=child-read-token', contractEnvelopes: true, childAuthRequired: true },
+  );
   assert.equal(elements.get('policy-form').hidden, true);
+  assert.equal(elements.get('save').disabled, true);
   assert.deepEqual(calls.map(call => call.path), ['/child-view/ch_01/audit']);
+  assert.equal(calls[0].options.credentials, 'omit');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer child-read-token');
+  assert.deepEqual(replacedUrls, ['/policy.html?view=child&child_id=ch_01']);
+  // Attempting submit in childView must never issue a PUT request.
+  await elements.get('policy-form').listeners.submit({ preventDefault() {}, currentTarget: {} });
+  assert.equal(calls.some(call => call.options.method === 'PUT'), false);
+});
+test('child audit view rejects ?token= query parameter without leaking it to server', async () => {
+  const { elements, calls, replacedUrls } = await startPage(
+    '?view=child&child_id=ch_01&token=leaked-secret',
+    '',
+    { childAuthRequired: true },
+  );
+  assert.equal(calls.length, 0);
+  assert.equal(elements.get('child-token-panel').hidden, false);
+  assert.match(elements.get('status').textContent, /\?token=/);
+  assert.deepEqual(replacedUrls, ['/policy.html?view=child&child_id=ch_01']);
 });

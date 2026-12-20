@@ -65,14 +65,13 @@ def request_payload(kind: str, subject: str, note: str) -> dict[str, str]:
 
 class RequestClient(LocalClient):
     def send_request(self, payload: dict[str, str]) -> None:
-        # Reuse the local bearer token, proxy bypass and redirect rejection from L3.
+        # Reuse the local auth headers, proxy bypass and redirect rejection from L3.
         request = Request(
             "http://127.0.0.1:47800/request",
             method="POST",
             headers={
-                "Authorization": f"Bearer {self.token}",
+                **self._auth_headers(),
                 "Content-Type": "application/json",
-                "Accept": "application/json",
             },
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         )

@@ -15,10 +15,16 @@ function requestsView(rows) {
         !['more_time', 'unblock'].includes(row.kind) || typeof row.note !== 'string' ||
         row.note.length > 500 || typeof row.subject !== 'string' ||
         (row.kind === 'unblock' && !row.subject) ||
-        (row.subject && !safeDomain(row.subject) && !/^[\w .-]+\.exe$/i.test(row.subject)) ||
+        (row.kind === 'more_time' && row.subject && row.subject !== 'screen_time') ||
+        (row.kind === 'unblock' && !safeDomain(row.subject) && !/^[\w .-]+\.exe$/i.test(row.subject)) ||
         /https?:\/\/|www\./i.test(row.note)) throw new Error('Yêu cầu chứa dữ liệu không hợp lệ hoặc URL');
     ids.add(row.id);
-    return { id: row.id, kind: row.kind, subject: row.subject, note: row.note };
+    return {
+      id: row.id,
+      kind: row.kind,
+      subject: row.kind === 'more_time' ? '' : row.subject,
+      note: row.note,
+    };
   });
 }
 
@@ -105,7 +111,11 @@ export function mountControls({ document, api = requestJson, search = '',
   }
   async function start() {
     $('commands-panel').hidden = childView;
-    if (childView) return;
+    if (childView) {
+      // Defense-in-depth (F-13): lock parent controls fieldset in read-only child view.
+      $('emergency-controls').disabled = true;
+      return;
+    }
     for (const [id, cmd] of [['lock-now', 'lock'], ['unlock-now', 'unlock'], ['add-time', 'add_time']]) {
       const button = $(id); buttons.push(button);
       button.disabled = !$('report-child').value;

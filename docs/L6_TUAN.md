@@ -26,18 +26,23 @@ Thời gian pytest báo 0.23s/46 ca là thời gian chạy test trên máy hiệ
 
 ## Luồng đã nối được và cần phối hợp
 
-| File/vùng | Triệu chứng/thiếu | Người phối hợp |
+| File/vùng | Trạng thái / việc còn cần phối hợp | Người phối hợp |
 |---|---|---|
-| [server/](../server/) chỉ `.gitkeep` | Chưa có auth/enroll/policy/heartbeat/WS/events/report/requests thực; không có app Uvicorn để chạy | Huy |
-| `agent/sync.py` và `common/policy_sign.py` chưa tồn tại | Chưa refresh/sync/verify HMAC, batch/offline/idempotency | Huy |
-| `agent/service.py`, timekeeper/appctl/dnsproxy/platform_win chưa tồn tại | Không có PID Agent/DNS Proxy hoặc applied-state/OS observer | Dương |
-| [CONTRACT](CONTRACT.md) mục 5 | Chưa định nghĩa idle upload, heartbeat hiện diện Tray, ACK command/applied policy | Huy chốt, Dương cung cấp observer; Tuấn nối trong test adapter |
-| [integration.mjs](../dashboard/integration.mjs) | decodeReport/decodeRequests/encodeResponse đang chủ động throw; báo cáo/phản hồi chỉ chạy fixture | Huy chốt JSON; Tuấn nối sau |
-| [controls.mjs](../dashboard/controls.mjs) | POST thành công chỉ là nhận, chưa có dữ liệu xác nhận thực thi | Huy + Dương |
-| [Tray L3](../agent/tray/__main__.py), [l3.py](../agent/tray/l3.py) | Đo idle chưa gửi; mất icon chỉ tự dừng Tray; quota cần last_block đúng lý do/người đặt | Huy/Dương chốt local API/lifecycle, Tuấn ghép |
-| [README](../README.md) | Bootstrap VM sạch 3.11 và cài đầy đủ trong 15 phút chưa thử | Cả nhóm khi Server/Agent đã sẵn sàng |
+| [server/](../server/) trên nhánh `c/l6` chỉ `.gitkeep` | Mã Server nằm trên nhánh `origin/b/l0-l1-mvp`, chờ Huy review & merge cùng `a/timekeeper` và `c/l6` vào `main` | Huy |
+| `agent/sync.py` và `common/policy_sign.py` | Nằm trên nhánh `origin/b/l0-l1-mvp` (Huy cần hoàn tất vá F-09, F-10, F-11, F-12, F-15, F-17 và mount `dashboard/`) | Huy |
+| `agent/service.py`, timekeeper/appctl/dnsproxy/platform_win | Đã hoàn thiện trên nhánh `origin/a/timekeeper` (PR #2), chờ merge vào `main` để chạy chung với Tray và Dashboard | Dương + Huy |
+| [integration.mjs](../dashboard/integration.mjs), [api.mjs](../dashboard/api.mjs), [app.js](../dashboard/app.js) | **Đã hoàn thiện trên `c/l6` (20/12/2026):** nối `decodeChildren`, `decodeDevices`, `decodeAudit`, `decodeReport`, `decodeRequests`, `encodeResponse` khớp CONTRACT v1.0; đồng bộ `csrf_token` từ `/auth/login` và `/auth/me` trong bộ nhớ JS; thêm `display_name` + mật khẩu ≥ 10 ký tự khi đăng ký | Tuấn (đã xong) ↔ Huy kiểm chứng khi merge |
+| [reports.mjs](../dashboard/reports.mjs), [policy.mjs](../dashboard/policy.mjs), [controls.mjs](../dashboard/controls.mjs) | **Đã vá F-13 trên `c/l6` (20/12/2026):** tách hẳn màn hình trẻ bằng `createChildApi` (chỉ `GET /child-view/`, `credentials: 'omit'`, mã xem chỉ-đọc lưu bộ nhớ JS, từ chối `?token=`), thêm form nhập mã chỉ-đọc và cảnh báo đăng xuất phụ huynh; chờ Huy cấp endpoint phát hành read-only child token phía Server | Tuấn (đã xong phần C) ↔ Huy (phần B) |
+| [Tray L3/L5](../agent/tray/__main__.py), [l3.py](../agent/tray/l3.py), [l5.py](../agent/tray/l5.py) | **Đã hoàn thiện trên `c/l6` (20/12/2026):** gửi `POST /idle` (`{"idle_sec": <float>}`) kèm `X-OGK-Local-Token` + `Authorization: Bearer` mỗi chu kỳ poll; nút quyền riêng tư đọc `GET /transparency` hiển thị `today_summary` trực tiếp (có fallback offline) | Tuấn (đã xong) ↔ Dương kiểm chứng khi merge |
+| [README](../README.md) | **Đã bổ sung hướng dẫn gia cố F-04/F-05/F-06/F-16** (`C:\Program Files\OGK`, ACL, `python -I`, Standard User, BIOS/BitLocker, khóa Proxy `HKCU`, tắt DoH trình duyệt, Firewall); chưa bấm giờ cài đặt thật trên VM sạch Python 3.11 | Cả nhóm sau khi merge vào `main` |
 
-Chưa có luồng nào được xác nhận chạy xuyên Dashboard–Server–Agent thật trong checkout này. Đường UI → fixture loopback và test logic đã kiểm; không dùng fixture để tuyên bố Server/Agent đã nối.
+## Cập nhật khắc phục sau Kiểm định An ninh (20/12/2026)
+
+- Thực hiện đầy đủ phần việc Khối C có thể làm độc lập trên nhánh `c/l6` theo `SECURITY_AUDIT.md` và `TODO_HUY_TUAN.md` (mục 2.1, 2.2 F-13 và phần tài liệu gia cố mục 2.3), không sửa file ngoài vùng sở hữu của Tuấn.
+- Kết quả hồi quy mới: **49/49 pytest** (+3 ca kiểm `POST /idle`, `poll_once`, `GET /transparency` & `format_transparency`) và **38/38 Node** (+5 ca kiểm CONTRACT v1.0 envelopes, `csrf_token` qua `/auth/login` & `/auth/me`, `decodeReport`/`decodeRequests`/`encodeResponse`, và tách quyền chỉ-đọc F-13 `createChildApi`).
+- Các hạng mục mục 2.3 vẫn cần hoàn tất sau khi merge đủ 3 nhánh vào `main`: chạy 5 kịch bản tích hợp thật (IT01–IT05), đo DNS thật bằng `tests/check_domains.py`, đo M4 thật (≥ 30 mẫu/nhóm), cài thử VM Windows sạch ≤ 15 phút có bấm giờ, tổng hợp `docs/BaoCao.docx` + `docs/BaoCaoKyThuatMang.pdf` (đủ M1–M6, gồm đầy đủ các đường vòng thực nghiệm & giới hạn kỹ thuật được chấp nhận của M3: IPv6/DoH Bootstrap, Proxy `HKCU`/VPN Extension/TLS ECH, Safe Mode, USB Live Boot, đánh đổi `fail_open_limited`), và quay `/demo/video.mp4`.
+
+Chưa có luồng nào được xác nhận chạy xuyên Dashboard–Server–Agent thật trong checkout `c/l6` này. Đường UI → fixture loopback CONTRACT v1.0 và test logic đã kiểm; không dùng fixture để tuyên bố Server/Agent đã nối thật.
 
 ## Tổng hợp nguồn báo cáo M1–M6
 

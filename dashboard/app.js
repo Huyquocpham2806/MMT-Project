@@ -10,12 +10,28 @@ const ui = Object.fromEntries(
 );
 
 let pairExpiry = 0;
+// Keep server-issued CSRF token in JS memory only (never localStorage or URL query).
+let sessionCsrfToken = "";
 
 function csrfToken() {
   const meta = document.querySelector('meta[name="csrf-token"]');
-  if (meta?.content) return meta.content;
+  if (meta?.content) return meta.content.trim();
   const cookie = document.cookie.split("; ").find((part) => part.startsWith("csrf_token="));
-  return cookie ? decodeURIComponent(cookie.slice("csrf_token=".length)) : "";
+  if (cookie) return decodeURIComponent(cookie.slice("csrf_token=".length));
+  return sessionCsrfToken;
+}
+
+async function ensureCsrf() {
+  // Hydrate CSRF token from GET /auth/me when the server sends it in JSON rather than a cookie.
+  if (csrfToken()) return;
+  try {
+    const me = await requestJson("/auth/me");
+    if (typeof me?.csrf_token === "string" && me.csrf_token.trim()) {
+      sessionCsrfToken = me.csrf_token.trim();
+    }
+  } catch (error) {
+    if (error.message === "HTTP 401") throw error;
+  }
 }
 
 async function requestJson(path, method = "GET", body) {
@@ -67,7 +83,8 @@ function updateCountdown() {
 }
 
 async function loadChildren() {
-  const children = await requestJson("/children");
+  const raw = await requestJson("/children");
+  const children = Array.isArray(raw) ? raw : (raw && typeof raw === "object" ? raw.children : null);
   if (!Array.isArray(children)) throw new Error("Danh sách hồ sơ không hợp lệ");
   const previous = ui["child-select"].value;
   ui["child-select"].replaceChildren();
@@ -83,7 +100,8 @@ async function loadChildren() {
 }
 
 async function loadDevices() {
-  const devices = await requestJson("/devices");
+  const raw = await requestJson("/devices");
+  const devices = Array.isArray(raw) ? raw : (raw && typeof raw === "object" ? raw.devices : null);
   if (!Array.isArray(devices)) throw new Error("Danh sách thiết bị không hợp lệ");
   ui["device-list"].replaceChildren();
   if (devices.length === 0) {
@@ -97,8 +115,9 @@ async function loadDevices() {
     const label = document.createElement("span");
     const state = document.createElement("span");
     label.textContent = device.hostname || device.device_id;
-    const online = device.online === true || device.state === "online";
-    state.textContent = online ? "Online" : "Offline";
+    const revoked = device.revoked === true;
+    const online = !revoked && (device.online === true || device.state === "online");
+    state.textContent = revoked ? "Đã gỡ" : (online ? "Online" : "Offline");
     state.className = `device-state ${online ? "online" : "offline"}`;
     row.append(label, state);
     ui["device-list"].append(row);
@@ -106,6 +125,7 @@ async function loadDevices() {
 }
 
 async function refreshFamily() {
+  await ensureCsrf();
   await Promise.all([loadChildren(), loadDevices()]);
   showFamily(true);
 }
@@ -117,10 +137,14 @@ ui["register-form"].addEventListener("submit", async (event) => {
   submit.disabled = true;
   try {
     const values = new FormData(form);
+    const email = String(values.get("email") || "").trim();
+    const displayName = String(values.get("display_name") || "").trim() || email.split("@")[0] || "Phụ huynh";
     await requestJson("/auth/register", "POST", {
-      email: values.get("email"), password: values.get("password"),
+      email,
+      password: values.get("password"),
+      display_name: displayName,
     });
-    ui["login-email"].value = values.get("email");
+    ui["login-email"].value = email;
     form.reset();
     report("Đã tạo tài khoản. Vui lòng đăng nhập.");
   } catch (error) {
@@ -137,9 +161,12 @@ ui["login-form"].addEventListener("submit", async (event) => {
   submit.disabled = true;
   try {
     const values = new FormData(form);
-    await requestJson("/auth/login", "POST", {
+    const result = await requestJson("/auth/login", "POST", {
       email: values.get("email"), password: values.get("password"),
     });
+    if (typeof result?.csrf_token === "string" && result.csrf_token.trim()) {
+      sessionCsrfToken = result.csrf_token.trim();
+    }
     form.reset();
     await refreshFamily();
     report("Đã đăng nhập.");
@@ -204,6 +231,7 @@ ui["refresh-devices"].addEventListener("click", async () => {
 ui["logout-button"].addEventListener("click", async () => {
   try {
     await requestJson("/auth/logout", "POST");
+    sessionCsrfToken = "";
     clearPairCode();
     ui["device-list"].replaceChildren();
     showFamily(false);

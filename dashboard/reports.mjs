@@ -1,13 +1,18 @@
-import { requestJson } from './api.mjs';
-import { decodeReport } from './integration.mjs';
+import { requestJson, createChildApi, extractSafeChildToken } from './api.mjs';
+import { decodeChildren, decodeReport } from './integration.mjs';
 import { deleteData, validateReport } from './report-model.mjs';
 import { mountControls } from './controls.mjs';
 
-export function mountReports({ document, api = requestJson, decode = decodeReport,
-  Chart = globalThis.Chart, search = '', confirm = globalThis.confirm,
-  prompt = globalThis.prompt, log = console.info, onDeleted = () => {} } = {}) {
+export function mountReports({
+  document, api, childApi, decode = decodeReport,
+  Chart = globalThis.Chart, search = '', hash = '', history = globalThis.history,
+  location = globalThis.location, confirm = globalThis.confirm,
+  prompt = globalThis.prompt, log = console.info, onDeleted = () => {},
+} = {}) {
   const $ = id => document.getElementById(id);
   const params = new URLSearchParams(search), childView = params.get('view') === 'child';
+  // Security (F-13): isolate read-only child view from parent session cookies unless test injects api.
+  const activeApi = api || (childView ? (childApi || createChildApi({ document })) : requestJson);
   let generation = 0, chart = null, deleting = false;
   const say = message => { $('report-status').textContent = message; log(`[L4][web] ${message}`); };
   function clear() {
@@ -36,15 +41,20 @@ export function mountReports({ document, api = requestJson, decode = decodeRepor
       `/children/${encodeURIComponent(id)}/reports?range=${range}`;
     say('Đang tải báo cáo…');
     try {
-      const response = await api(path);
+      const response = await activeApi(path);
       if (version !== generation) return;
       const data = validateReport(decode(response));
       $('total').textContent = `${childView ? 'Hôm nay em đã dùng' : 'Tổng thời gian'}: ${(data.totalSec / 60).toFixed(1)} phút`;
       $('blocked').textContent = `Số lần bị chặn: ${data.blockedCount}`;
       list('top-apps', data.apps.map(row => `${row.subject}: ${(row.durationSec / 60).toFixed(1)} phút`));
-      list('top-domains', data.domains.map(row => `${row.subject}: ${(row.durationSec / 60).toFixed(1)} phút`));
+      list('top-domains', data.domains.map(row => (
+        row.count !== undefined
+          ? `${row.subject}: ${row.count} lượt`
+          : `${row.subject}: ${(row.durationSec / 60).toFixed(1)} phút`
+      )));
       list('buckets', data.buckets.map(row => `${row.ts}: ${(row.durationSec / 60).toFixed(1)} phút`));
       $('report-data').hidden = false;
+      if (childView && $('child-token-panel')) $('child-token-panel').hidden = true;
       if (Chart) {
         try {
           chart = new Chart($('usage-chart'), { type: 'bar', data: {
@@ -54,7 +64,16 @@ export function mountReports({ document, api = requestJson, decode = decodeRepor
         } catch { $('chart-note').textContent = 'Chưa vẽ được biểu đồ. Em vẫn xem được số liệu bên dưới.'; }
       } else $('chart-note').textContent = 'Chưa tải được thư viện biểu đồ. Số liệu có bên dưới.';
       say(childView ? '🌱 Đây là số liệu để em và bố mẹ cùng xem.' : 'Đã tải báo cáo từ Server.');
-    } catch (error) { if (version === generation) { clear(); say(`Chưa tải được báo cáo: ${error.message}`); } }
+    } catch (error) {
+      if (version !== generation) return;
+      clear();
+      if (childView && /401|403/.test(error.message) && $('child-token-panel')) {
+        $('child-token-panel').hidden = false;
+        say('Cần mã xem chỉ-đọc của thiết bị trẻ để tải báo cáo hôm nay.');
+        return;
+      }
+      say(`Chưa tải được báo cáo: ${error.message}`);
+    }
   }
   async function remove() {
     if (childView || deleting || !$('report-child').value) return;
@@ -63,7 +82,7 @@ export function mountReports({ document, api = requestJson, decode = decodeRepor
     $('emergency-controls').disabled = true;
     for (const name of ['delete-data', 'report-child', 'range', 'refresh-report']) $(name).disabled = true;
     try {
-      if (await deleteData(id, { api, confirm, prompt })) {
+      if (await deleteData(id, { api: activeApi, confirm, prompt })) {
         generation++; clear();
         onDeleted();
         $('delete-status').textContent = 'Server đã chấp nhận yêu cầu xóa. Chưa có xác nhận xóa trên máy trẻ.';
@@ -80,6 +99,22 @@ export function mountReports({ document, api = requestJson, decode = decodeRepor
   $('range').addEventListener('change', load);
   $('refresh-report').addEventListener('click', load);
   $('delete-data').addEventListener('click', remove);
+  if ($('child-token-form')) {
+    $('child-token-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!childView || typeof activeApi.setToken !== 'function') return;
+      const input = $('child-token-input');
+      const raw = input?.value || '';
+      try {
+        activeApi.setToken(raw);
+        if (input) input.value = '';
+        say('Đã nạp mã xem chỉ-đọc vào bộ nhớ phiên hiện tại.');
+        await load();
+      } catch (error) {
+        say(error.message);
+      }
+    });
+  }
   async function start() {
     $('delete-panel').hidden = childView;
     $('range-control').hidden = childView;
@@ -88,12 +123,25 @@ export function mountReports({ document, api = requestJson, decode = decodeRepor
       if (childView) {
         $('title').textContent = 'Hôm nay em đã dùng gì';
         $('intro').textContent = '🌱 Cùng bố mẹ xem em đã dùng thời gian thế nào nhé!';
+        $('delete-data').disabled = true;
+        $('report-child').disabled = true;
         const id = params.get('child_id');
         if (!id) throw new Error('Thiếu hồ sơ đã ghép đôi của em.');
+        const tokenInfo = extractSafeChildToken({ search, hash, history, location });
         const option = document.createElement('option'); option.value = id; option.textContent = 'Số liệu của em'; $('report-child').append(option);
+        if (tokenInfo.rejectedQueryToken) {
+          if ($('child-token-panel')) $('child-token-panel').hidden = false;
+          $('refresh-report').disabled = false;
+          say('Không chấp nhận mã xem trong đường dẫn (?token=). Hãy nhập mã chỉ-đọc bên dưới.');
+          return;
+        }
+        if (tokenInfo.token && typeof activeApi.setToken === 'function') {
+          activeApi.setToken(tokenInfo.token);
+        }
       } else {
-        const children = await api('/children');
-        if (!Array.isArray(children) || !children.length) throw new Error('Hãy tạo hồ sơ ở trang Gia đình trước.');
+        if (typeof activeApi.syncCsrf === 'function') await activeApi.syncCsrf();
+        const children = decodeChildren(await activeApi('/children'));
+        if (!children.length) throw new Error('Hãy tạo hồ sơ ở trang Gia đình trước.');
         for (const child of children) {
           const option = document.createElement('option'); option.value = child.child_id; option.textContent = child.name; $('report-child').append(option);
         }
@@ -107,7 +155,9 @@ export function mountReports({ document, api = requestJson, decode = decodeRepor
 }
 
 if (typeof document !== 'undefined') {
-  const options = { document, search: location.search };
+  const options = {
+    document, search: location.search, hash: location.hash, history, location,
+  };
   const controls = mountControls(options);
   await mountReports({ ...options, onDeleted: controls.clear }).start();
   await controls.start();

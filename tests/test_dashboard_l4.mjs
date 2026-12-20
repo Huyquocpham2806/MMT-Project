@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { createApi } from '../dashboard/api.mjs';
+import { createApi, createChildApi } from '../dashboard/api.mjs';
+import { decodeReport } from '../dashboard/integration.mjs';
 import { deleteData, validateReport } from '../dashboard/report-model.mjs';
 import { mountReports } from '../dashboard/reports.mjs';
 import { dom, reportFixture } from './helpers/report-dom.mjs';
@@ -74,13 +75,120 @@ test('report model sorts top 10 and rejects URL, subdomains and invalid duration
   assert.throws(() => validateReport({ ...data, blockedCount: 0.5 }));
 });
 
-test('missing wire adapter reports integration gap, never displays fake zeros', async () => {
-  const document = dom();
-  const app = mountReports({ document, search: '?view=child&child_id=ch_01',
-    api: async () => ({}), log() {} });
+test('CONTRACT v1.0 report adapter decodes domain counts faithfully and rejects empty responses without fake zeros', async () => {
+  const contractPayload = {
+    total_min: 45.5,
+    blocked_count: 3,
+    by_day: [{ date: '2026-11-22', minutes: 45.5 }],
+    top_apps: [{ subject: 'notepad.exe', minutes: 45.5 }],
+    top_domains: [{ subject: 'wikipedia.org', count: 12 }],
+  };
+  const validDoc = dom();
+  const validApp = mountReports({
+    document: validDoc,
+    search: '?view=child&child_id=ch_01',
+    decode: decodeReport,
+    Chart: null,
+    api: async () => contractPayload,
+    log() {},
+  });
+  await validApp.start();
+  assert.equal(validDoc.getElementById('report-data').hidden, false);
+  assert.match(validDoc.getElementById('total').textContent, /45.5 phút/);
+  assert.equal(validDoc.getElementById('top-domains').children[0].textContent, 'wikipedia.org: 12 lượt');
+
+  const badDoc = dom();
+  const badApp = mountReports({
+    document: badDoc,
+    search: '?view=child&child_id=ch_01',
+    api: async () => ({}),
+    log() {},
+  });
+  await badApp.start();
+  assert.equal(badDoc.getElementById('report-data').hidden, true);
+  assert.match(badDoc.getElementById('report-status').textContent, /total_min|không hợp lệ/);
+});
+
+test('child view isolates read-only createChildApi (credentials omit, GET-only, Bearer token, rejects ?token=)', async () => {
+  const calls = [];
+  const childApi = createChildApi({
+    document: dom('csrf_token=parent-secret'),
+    fetcher: async (path, options) => {
+      calls.push({ path, options });
+      if (options.headers.Authorization !== 'Bearer child-ro-token') {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total_min: 20,
+          blocked_count: 1,
+          by_day: [{ date: '2026-11-22', minutes: 20 }],
+          top_apps: [{ subject: 'notepad.exe', minutes: 20 }],
+          top_domains: [{ subject: 'example.test', count: 4 }],
+        }),
+      };
+    },
+  });
+  await assert.rejects(childApi('/child-view/ch_01/today', 'DELETE'), /read-only/);
+  await assert.rejects(childApi('/children/ch_01/reports', 'GET'), /chỉ-đọc/);
+  assert.equal(calls.length, 0);
+
+  const document = dom('csrf_token=parent-secret');
+  const app = mountReports({
+    document,
+    childApi,
+    search: '?view=child&child_id=ch_01',
+    Chart: null,
+    log() {},
+  });
   await app.start();
-  assert.equal(document.getElementById('report-data').hidden, true);
-  assert.match(document.getElementById('report-status').textContent, /Huy chốt/);
+  assert.equal(calls[0].options.credentials, 'omit');
+  assert.equal(document.getElementById('child-token-panel').hidden, false);
+
+  document.getElementById('child-token-input').value = 'child-ro-token';
+  await document.getElementById('child-token-form').trigger('submit');
+  assert.equal(document.getElementById('child-token-input').value, '');
+  assert.equal(calls[1].options.headers.Authorization, 'Bearer child-ro-token');
+  assert.equal(calls[1].options.credentials, 'omit');
+  assert.equal(document.getElementById('report-data').hidden, false);
+  assert.equal(document.getElementById('child-token-panel').hidden, true);
+
+  const leakDoc = dom();
+  const replaced = [];
+  const leakCalls = [];
+  const leakApp = mountReports({
+    document: leakDoc,
+    childApi: createChildApi({
+      document: leakDoc,
+      fetcher: async () => { leakCalls.push(1); return { ok: true, status: 200, json: async () => ({}) }; },
+    }),
+    search: '?view=child&child_id=ch_01&token=bad-query-token',
+    location: { pathname: '/reports.html' },
+    history: { replaceState(_s, _t, url) { replaced.push(url); } },
+    Chart: null,
+    log() {},
+  });
+  await leakApp.start();
+  assert.equal(leakCalls.length, 0);
+  assert.equal(leakDoc.getElementById('child-token-panel').hidden, false);
+  assert.deepEqual(replaced, ['/reports.html?view=child&child_id=ch_01']);
+});
+
+test('createApi hydrates CSRF token from /auth/me via syncCsrf', async () => {
+  const calls = [];
+  const api = createApi({
+    document: dom(''),
+    fetcher: async (path, options) => {
+      calls.push({ path, options });
+      if (path === '/auth/me') return { ok: true, status: 200, json: async () => ({ csrf_token: 'hydrated-csrf' }) };
+      return { ok: true, status: 204 };
+    },
+  });
+  assert.equal(await api.syncCsrf(), true);
+  await api('/children/ch_01/data', 'DELETE');
+  assert.equal(calls[1].options.headers['X-CSRF-Token'], 'hydrated-csrf');
 });
 
 test('stale request cannot overwrite a newer report or deleted data', async () => {

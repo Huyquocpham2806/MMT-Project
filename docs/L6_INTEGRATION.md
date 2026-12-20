@@ -11,18 +11,18 @@ Ngày 26/11/2026: **0/5 kịch bản toàn hệ thống đã chạy**. Không bi
 | File | Ca chạy | Phạm vi |
 |---|---:|---|
 | [test_dashboard_ping.mjs](../tests/test_dashboard_ping.mjs) | 2 | Ping thành công/lỗi |
-| [test_dashboard_l1.mjs](../tests/test_dashboard_l1.mjs) | 4 | Chart local, đăng nhập/hồ sơ/ghép đôi, trạng thái, hết mã |
-| [test_dashboard_l2.mjs](../tests/test_dashboard_l2.mjs) | 9 | Lịch/payload/input/CSV/audit/CSRF/child API |
-| [test_dashboard_l4.mjs](../tests/test_dashboard_l4.mjs) | 8 | Báo cáo, xóa hai bước, stale response, API |
-| [test_dashboard_l5.mjs](../tests/test_dashboard_l5.mjs) | 9 | Lệnh, phản hồi, lỗi, chống lặp, CSRF, dữ liệu sai |
-| [test_l6_demo.mjs](../tests/test_l6_demo.mjs) | 1 | HTTP loopback thật tới fixture; không gọi Agent |
+| [test_dashboard_l1.mjs](../tests/test_dashboard_l1.mjs) | 5 | Chart local, đăng nhập/hồ sơ/ghép đôi, trạng thái/đã gỡ, hết mã, envelope CONTRACT v1.0 + CSRF từ `/auth/login`/`/auth/me` |
+| [test_dashboard_l2.mjs](../tests/test_dashboard_l2.mjs) | 11 | Lịch/payload/input/CSV/audit/CSRF (`/auth/me`)/CONTRACT v1.0/tách quyền child-view F-13 (reject `?token=`, `credentials: 'omit'`) |
+| [test_dashboard_l4.mjs](../tests/test_dashboard_l4.mjs) | 10 | Báo cáo CONTRACT v1.0 (lượt domain), xóa hai bước, stale response, `syncCsrf`, tách quyền `createChildApi` F-13 |
+| [test_dashboard_l5.mjs](../tests/test_dashboard_l5.mjs) | 9 | Lệnh, phản hồi CONTRACT v1.0 (`decision`/`minutes`/`reply`), lọc `pending` & `screen_time`, lỗi, chống lặp, CSRF, dữ liệu sai |
+| [test_l6_demo.mjs](../tests/test_l6_demo.mjs) | 1 | HTTP loopback thật tới fixture CONTRACT v1.0 dùng `integration.mjs` sản phẩm; không gọi Agent |
 | [test_tray.py](../tests/test_tray.py) | 2 | Gate icon hiện/ẩn |
-| [test_tray_l3.py](../tests/test_tray_l3.py) | 11 | Idle/lock bằng mock, cảnh báo/ân hạn, giải thích, client |
-| [test_tray_l5.py](../tests/test_tray_l5.py) | 15 | Request payload, token, lỗi gửi (có tham số hóa) |
+| [test_tray_l3.py](../tests/test_tray_l3.py) | 14 | Idle/lock bằng mock, gửi `POST /idle` & `poll_once`, `GET /transparency`, cảnh báo/ân hạn, giải thích, client |
+| [test_tray_l5.py](../tests/test_tray_l5.py) | 15 | Request payload, token (`Bearer` + `X-OGK-Local-Token`), lỗi gửi (có tham số hóa) |
 | [test_check_domains.py](../tests/test_check_domains.py) | 5 | Parse DNS/timeout/đối chứng bằng mock |
 | [test_m4.py](../tests/test_m4.py) | 13 | Công cụ đo bằng dữ liệu tổng hợp, không phải số đo hiệu năng |
 
-**Tổng: 33 Node +46 pytest, 0 fail/skip.** Pytest có 34 hàm riêng sau gộp tham số, trong đó 10 hàm M4 và 1 wrapper chạy lại gate tray. Ngay khi bỏ M4 và wrapper vẫn còn **23 hàm Python logic sản phẩm/test DNS**, vượt tối thiểu 15; không cần dựa vào số ca tham số để đạt mốc. Điều này không thay thế unit test còn thiếu của timekeeper/appctl/HMAC/ownership thuộc Dương/Huy.
+**Tổng (20/12/2026): 38 Node + 49 pytest, 0 fail/skip.** Pytest có 37 hàm riêng sau gộp tham số, trong đó 10 hàm M4 và 1 wrapper chạy lại gate tray. Ngay khi bỏ M4 và wrapper vẫn còn **26 hàm Python logic sản phẩm/test DNS**, vượt tối thiểu 15; không cần dựa vào số ca tham số để đạt mốc. Điều này không thay thế unit test còn thiếu của phần Server/Agent hoặc 5 bài tích hợp thật sau khi merge cả 3 nhánh.
 
 Lệnh và output thô: [README](../README.md), [summary](results/l6-2026-11-26/summary.json), [pytest](results/l6-2026-11-26/pytest.txt), [JUnit](results/l6-2026-11-26/pytest.xml), [Node TAP](results/l6-2026-11-26/node.tap). Cấu hình thực: Python 3.10.11, Node 24.11.1, Windows build 26200; chưa chạy Python 3.11/VM sạch.
 

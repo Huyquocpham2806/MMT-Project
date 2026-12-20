@@ -34,9 +34,20 @@
       <select id="range"><option value="day">Hôm nay</option><option value="week">Tuần này</option></select>
     </div>
     <button id="refresh-report" type="button" disabled>Làm mới báo cáo</button>
-    <div class="report-shortcuts"><a href="#commands-panel" class="parent-only">Yêu cầu và điều khiển</a><p id="child-link-row" hidden><a id="child-link">Hôm nay em đã dùng gì →</a></p></div>
+    <div class="report-shortcuts"><a href="#commands-panel" class="parent-only">Yêu cầu và điều khiển</a><p id="child-link-row" hidden><a id="child-link">Hôm nay em đã dùng gì →</a><br><span class="field-help parent-only">Lưu ý bảo mật: Mở trên thiết bị của trẻ hoặc đăng xuất tài khoản phụ huynh trước khi giao trình duyệt cho trẻ.</span></p></div>
   </section>
   <p id="report-status" class="status" role="status" aria-live="polite"></p>
+  <section id="child-token-panel" class="panel" hidden>
+    <h2>Xác thực chế độ chỉ-đọc của em</h2>
+    <p class="notice">Màn hình của em dùng mã xem chỉ-đọc riêng, không dùng phiên đăng nhập của phụ huynh. Nếu dùng chung trình duyệt, phụ huynh hãy đăng xuất tài khoản quản trị trước.</p>
+    <form id="child-token-form" class="inline-form">
+      <div>
+        <label for="child-token-input">Mã xem chỉ-đọc của thiết bị trẻ</label>
+        <input id="child-token-input" name="child_token" type="password" autocomplete="off" required>
+      </div>
+      <button type="submit">Xem báo cáo hôm nay</button>
+    </form>
+  </section>
   <section id="commands-panel" class="panel" hidden>
     <h2>Lệnh khẩn và lời nhắn của con</h2>
     <p>Server nhận lệnh chưa có nghĩa máy trẻ đã thực thi. Thời gian dưới 5 giây cần đo khi chạy đủ hệ thống.</p>
