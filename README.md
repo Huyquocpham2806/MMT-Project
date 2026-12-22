@@ -3,7 +3,7 @@
 Ứng dụng cho trẻ 6–11 tuổi và phụ huynh: minh bạch, có biểu tượng luôn hiện, giải thích lý do chặn, không theo dõi lén.
 
 **Huy**: Server/đồng bộ/bảo mật. **Dương**: lõi Agent Windows/DNS. **Tuấn**: Dashboard/Tray/kiểm thử/tài liệu.
-Đọc [phân công](CHIA_VIEC.md), [quy tắc](AGENTS.md) và [hợp đồng](docs/CONTRACT.md).
+Đọc [quy tắc dự án](AGENTS.md) và [hợp đồng giao tiếp](docs/CONTRACT.md).
 
 ## Trạng thái nhánh `main` (đã gộp đủ 3 khối A + B + C)
 
