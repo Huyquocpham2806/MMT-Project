@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OGK · Đồng hành cùng gia đình</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="ping.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main class="layout">
+      <header class="header">
+        <div>
+          <p class="eyebrow">OGK · Công cụ đồng hành</p>
+          <h1>Gia đình mình cùng quản lý thời gian</h1>
+          <p>Việc ghép máy luôn minh bạch với trẻ. Biểu tượng OGK sẽ hiện trên máy của em.</p>
+        </div>
+        <button id="logout-button" class="secondary" type="button" hidden>Đăng xuất</button>
+      </header>
+
+      <p id="app-status" class="status" role="status" aria-live="polite"></p>
+
+      <section id="auth-section" class="panel" aria-labelledby="auth-title">
+        <h2 id="auth-title">Dành cho phụ huynh</h2>
+        <div class="auth-grid">
+          <form id="login-form">
+            <h3>Đăng nhập</h3>
+            <label for="login-email">Email</label>
+            <input id="login-email" name="email" type="email" autocomplete="username" required>
+            <label for="login-password">Mật khẩu</label>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+            <button type="submit">Đăng nhập</button>
+          </form>
+          <form id="register-form">
+            <h3>Tạo tài khoản</h3>
+            <label for="register-email">Email</label>
+            <input id="register-email" name="email" type="email" autocomplete="username" required>
+            <label for="register-password">Mật khẩu</label>
+            <input id="register-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+            <button type="submit" class="secondary">Đăng ký</button>
+          </form>
+        </div>
+      </section>
+
+      <section id="family-section" hidden>
+        <div class="panel">
+          <h2>Hồ sơ trẻ</h2>
+          <form id="child-form" class="inline-form">
+            <div>
+              <label for="child-name">Tên gọi của em</label>
+              <input id="child-name" name="name" maxlength="80" required>
+            </div>
+            <button type="submit">Thêm hồ sơ</button>
+          </form>
+          <label for="child-select">Chọn hồ sơ để ghép máy</label>
+          <select id="child-select"></select>
+        </div>
+
+        <div class="panel">
+          <h2>Thêm thiết bị</h2>
+          <p>Tạo mã rồi nhập mã này trên ứng dụng OGK ở máy của trẻ. Mã chỉ có hiệu lực trong 10 phút.</p>
+          <button id="pair-button" type="button" disabled>Tạo mã ghép đôi</button>
+          <div id="pair-result" class="pair-result" hidden>
+            <p>Mã ghép đôi</p>
+            <strong id="pair-code" class="pair-code"></strong>
+            <p id="pair-countdown" role="timer"></p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="section-heading">
+            <h2>Thiết bị đã ghép</h2>
+            <button id="refresh-devices" class="secondary" type="button">Làm mới</button>
+          </div>
+          <p>Trạng thái được cập nhật mỗi phút theo nhịp tim của thiết bị.</p>
+          <ul id="device-list" class="device-list"></ul>
+        </div>
+      </section>
+
+      <section class="panel diagnostics" aria-labelledby="ping-title">
+        <h2 id="ping-title">Kiểm tra kết nối</h2>
+        <button id="ping-button" class="secondary" type="button">Ping máy chủ</button>
+        <p id="ping-status" role="status" aria-live="polite">Chưa kiểm tra kết nối.</p>
+        <pre id="ping-log" aria-label="Nhật ký kết nối"></pre>
+      </section>
+    </main>
+  </body>
+</html>
