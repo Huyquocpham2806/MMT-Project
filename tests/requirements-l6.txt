@@ -1,0 +1,5 @@
+# Test/measurement dependencies only; not Server/Agent deployment dependencies.
+pytest>=8,<10
+psutil>=5.9,<8
+black>=24,<27
+ruff>=0.8,<1
