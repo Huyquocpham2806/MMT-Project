@@ -57,6 +57,7 @@ class Settings:
     master_key: bytes
     cookie_secure: bool
     session_ttl_hours: int = 12
+    child_view_token_ttl_hours: int = 24
     access_token_ttl_min: int = 15
     refresh_token_ttl_days: int = 30
     enroll_code_ttl_min: int = 10
@@ -69,7 +70,12 @@ def load_settings() -> Settings:
     """Construct Settings from current process environment."""
     env_mode = os.environ.get("OGK_ENV", "development").strip().lower()
     db_url = os.environ.get("OGK_DATABASE_URL", "sqlite:///./ogk_server.db").strip()
-    cookie_secure = os.environ.get("OGK_COOKIE_SECURE", "false").lower() == "true"
+    # Default to Secure cookies in production to prevent cleartext cookie interception.
+    cookie_secure_raw = os.environ.get("OGK_COOKIE_SECURE")
+    if cookie_secure_raw is None:
+        cookie_secure = env_mode == "production"
+    else:
+        cookie_secure = cookie_secure_raw.strip().lower() == "true"
     return Settings(
         env=env_mode,
         database_url=db_url,

@@ -73,8 +73,8 @@ def test_l1_auth_validation_lockout_and_logout(client: TestClient) -> None:
     no_csrf = client.post("/children", json={"name": "Bé An", "age_group": "6-11"})
     assert no_csrf.status_code == 403
 
-    # Logout revokes session server-side
-    out = client.post("/auth/logout")
+    # Logout revokes session server-side (requires valid CSRF token)
+    out = client.post("/auth/logout", headers={"X-CSRF-Token": csrf})
     assert out.status_code == 200
     after_logout = client.get("/children")
     assert after_logout.status_code == 401
@@ -309,8 +309,10 @@ def test_l2_policy_update_and_l4_event_dedup_and_url_rejection(test_app, tmp_pat
     assert flushed == {"accepted": 1, "duplicates": 0}
     assert sync.store.peek_events() == []
 
-    # L5 WebSocket urgent command delivery
-    with parent_client.websocket_connect(f"/ws/agent?token={creds.access_token}") as ws:
+    # L5 WebSocket urgent command delivery (authenticated via Authorization Bearer header)
+    with parent_client.websocket_connect(
+        "/ws/agent", headers={"Authorization": f"Bearer {creds.access_token}"}
+    ) as ws:
         cmd_resp = parent_client.post(
             f"/children/{child_id}/commands",
             json={"cmd": "lock"},

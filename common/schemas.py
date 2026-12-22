@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Role(str, Enum):
@@ -36,7 +36,7 @@ class RegisterRequest(BaseModel):
 
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=10, max_length=128)
-    display_name: str = Field(min_length=1, max_length=100)
+    display_name: str = Field(default="", max_length=100)
 
 
 class LoginRequest(BaseModel):
@@ -114,8 +114,8 @@ class HeartbeatResponse(BaseModel):
 class DailyQuota(BaseModel):
     """Weekday and weekend screen-time budgets in minutes."""
 
-    weekday: int = Field(ge=5, le=720, default=90)
-    weekend: int = Field(ge=5, le=720, default=120)
+    weekday: int = Field(ge=1, le=720, default=90)
+    weekend: int = Field(ge=1, le=720, default=120)
 
 
 class AppRuleItem(BaseModel):
@@ -154,6 +154,7 @@ class PolicyUpdateInput(BaseModel):
     """Policy fields configurable by parent via PUT /children/{id}/policy."""
 
     age_group: Literal["6-11"] = "6-11"
+    set_by: str | None = Field(default=None, max_length=100)
     daily_quota_min: DailyQuota = Field(default_factory=DailyQuota)
     schedule: list[list[int]]
     warnings_min: list[int] = Field(default_factory=lambda: [10, 5, 1])
@@ -217,6 +218,9 @@ def build_default_policy(
 class EventItem(BaseModel):
     """Strict 7-field telemetry event plus idempotency_key for dedup."""
 
+    # AGENTS.md constraints #1 & #4: forbid extra fields (e.g., window_title, url, keystrokes).
+    model_config = ConfigDict(extra="forbid")
+
     idempotency_key: str = Field(min_length=8, max_length=64)
     ts: datetime
     device_id: str = Field(min_length=3, max_length=64)
@@ -254,7 +258,7 @@ class ChildRequestCreate(BaseModel):
     """Child transparency request ('more_time' or 'unblock')."""
 
     kind: Literal["more_time", "unblock"]
-    subject: str = Field(min_length=1, max_length=128)
+    subject: str = Field(default="", max_length=128)
     note: str = Field(default="", max_length=500)
 
 

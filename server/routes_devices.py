@@ -30,6 +30,7 @@ from server.deps import (
     require_parent_write,
 )
 from server.models import CommandRecord, Device, EnrollCode, Parent, PolicyRecord, utc_now
+from server.routes_realtime import ws_manager
 from server.security import (
     IpRateLimiter,
     create_jwt,
@@ -44,6 +45,7 @@ from server.security import (
 router = APIRouter()
 _logger = get_logger("ogk.server.devices")
 _enroll_limiter = IpRateLimiter(max_requests=15, window_sec=60)
+_refresh_limiter = IpRateLimiter(max_requests=30, window_sec=60)
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -104,13 +106,34 @@ def enroll_device(
 ) -> EnrollResponse:
     """Pair a Windows device using an 8-char code and return credentials + device secret."""
     client_ip = request.client.host if request.client else "unknown"
-    _enroll_limiter.check(client_ip)
+    limiter = getattr(request.app.state, "enroll_limiter", _enroll_limiter)
+    limiter.check(client_ip)
 
     normalized_code = body.code.strip().upper()
-    record = db.query(EnrollCode).filter(EnrollCode.code == normalized_code).first()
     now = utc_now()
 
-    if record is None or record.used_at is not None or ensure_utc(record.expires_at) <= now:
+    # Atomic single-use claim: executing conditional UPDATE first forces SQLite to
+    # serialize concurrent /enroll requests before reading, closing the TOCTOU window
+    # where two devices could pair with the same 8-char code.
+    claimed = (
+        db.query(EnrollCode)
+        .filter(
+            EnrollCode.code == normalized_code,
+            EnrollCode.used_at.is_(None),
+            EnrollCode.expires_at > now,
+        )
+        .update({"used_at": now}, synchronize_session=False)
+    )
+    if claimed != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enrollment code is invalid, expired, or already used",
+        )
+
+    record = db.query(EnrollCode).filter(EnrollCode.code == normalized_code).first()
+    if record is None or ensure_utc(record.expires_at) <= now:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Enrollment code is invalid, expired, or already used",
@@ -132,7 +155,6 @@ def enroll_device(
     )
     access_token, refresh_token = _issue_device_tokens(device, settings)
     device.refresh_token_hash = sha256_hex(refresh_token)
-    record.used_at = now
 
     latest_ver = (
         db.query(func.max(PolicyRecord.version))
@@ -170,10 +192,14 @@ def enroll_device(
 @router.post("/token/refresh")
 def refresh_device_token(
     body: TokenRefreshRequest,
+    request: Request,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, str]:
     """Rotate device access and refresh tokens when access token expires."""
+    client_ip = request.client.host if request.client else "unknown"
+    limiter = getattr(request.app.state, "refresh_limiter", _refresh_limiter)
+    limiter.check(client_ip)
     payload = decode_jwt(body.refresh_token, expected_type="device_refresh", settings=settings)
     device_id = payload.get("sub")
     device = (
@@ -227,13 +253,13 @@ def list_devices(
 
 
 @router.delete("/devices/{device_id}")
-def revoke_device(
+async def revoke_device(
     device_id: str,
     request: Request,
     user: Parent = Depends(require_parent_write),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
-    """Revoke a device and invalidate its tokens immediately."""
+    """Revoke a device, invalidate its tokens, and drop any active WebSocket immediately."""
     device = get_owned_device(db, device_id, user)
     device.revoked = True
     device.refresh_token_hash = ""
@@ -247,6 +273,7 @@ def revoke_device(
         old_val=device.id,
     )
     db.commit()
+    await ws_manager.close_device(device.child_id, device.id, code=4403)
     log_flow(_logger, 1, "server", f"Revoked device {device.id}")
     return {"status": "revoked", "device_id": device.id}
 

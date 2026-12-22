@@ -106,7 +106,7 @@ def seed_demo_data(
         ("app_stop", "wordpad.exe", 900, 0),
         ("app_stop", "chrome.exe", 600, 0),
         ("domain_query", "wikipedia.org", 0, 0),
-        ("domain_query", "school.example.edu.vn", 0, 0),
+        ("domain_query", "example.edu.vn", 0, 0),
         ("blocked_domain", "example-games.test", 0, 0),
         ("app_stop", "mspaint.exe", 1200, 1),
     ]

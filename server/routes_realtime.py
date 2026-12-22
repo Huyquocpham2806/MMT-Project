@@ -32,15 +32,17 @@ from server.deps import (
     get_db,
     get_settings,
     record_audit,
+    require_child_view_access,
     require_device,
     require_parent_read,
     require_parent_write,
 )
 from server.models import ChildRequest, CommandRecord, Device, EventRecord, Parent, utc_now
-from server.security import decode_jwt, get_owned_child
+from server.security import IpRateLimiter, decode_jwt, get_owned_child
 
 router = APIRouter()
 _logger = get_logger("ogk.server.realtime")
+_request_limiter = IpRateLimiter(max_requests=20, window_sec=60)
 
 
 class AgentConnectionManager:
@@ -59,6 +61,17 @@ class AgentConnectionManager:
             del child_map[device_id]
             if not child_map:
                 del self._connections[child_id]
+
+    async def close_device(self, child_id: str, device_id: str, code: int = 4403) -> None:
+        """Immediately terminate an active device WebSocket upon revocation."""
+        child_map = self._connections.get(child_id)
+        ws = child_map.get(device_id) if child_map else None
+        self.disconnect(child_id, device_id)
+        if ws is not None:
+            try:
+                await ws.close(code=code)
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                pass
 
     async def push_to_child(self, child_id: str, payload: dict) -> int:
         """Push urgent command to all connected devices of a child; returns count sent."""
@@ -111,23 +124,25 @@ def ingest_events(
             duplicates += 1
             continue
 
-        db.add(
-            EventRecord(
-                idempotency_key=ev.idempotency_key,
-                ts=ev.ts,
-                device_id=ev.device_id,
-                child_id=ev.child_id,
-                type=ev.type.value,
-                subject=ev.subject,
-                duration_sec=ev.duration_sec,
-                policy_id=ev.policy_id,
-            )
-        )
+        # Savepoint per event ensures an IntegrityError duplicate never rolls back
+        # earlier valid events in the same batch.
         try:
-            db.flush()
+            with db.begin_nested():
+                db.add(
+                    EventRecord(
+                        idempotency_key=ev.idempotency_key,
+                        ts=ev.ts,
+                        device_id=ev.device_id,
+                        child_id=ev.child_id,
+                        type=ev.type.value,
+                        subject=ev.subject,
+                        duration_sec=ev.duration_sec,
+                        policy_id=ev.policy_id,
+                    )
+                )
+                db.flush()
             accepted += 1
         except IntegrityError:
-            db.rollback()
             duplicates += 1
 
     db.commit()
@@ -195,13 +210,10 @@ def get_reports_parent(
 
 @router.get("/child-view/{child_id}/today")
 def get_today_child_view(
-    child_id: str,
-    device: Device = Depends(require_device),
+    child_id: str = Depends(require_child_view_access),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Return identical daily summary to the child transparency screen."""
-    if device.child_id != child_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Child ID mismatch")
+    """Return identical daily summary to read-only child_view or enrolled device (F-13)."""
     return _aggregate_reports(db, child_id, days=1)
 
 
@@ -291,10 +303,13 @@ async def send_urgent_command(
 @router.post("/requests", status_code=status.HTTP_201_CREATED)
 def submit_child_request(
     body: ChildRequestCreate,
+    request: Request,
     device: Device = Depends(require_device),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Allow the child (via Tray UI -> Service -> sync.py) to request more time or unblock."""
+    limiter = getattr(request.app.state, "request_limiter", _request_limiter)
+    limiter.check(device.id)
     req_id = f"req_{secrets.token_hex(6)}"
     db.add(
         ChildRequest(
@@ -356,6 +371,11 @@ async def respond_to_request(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
     get_owned_child(db, row.child_id, user)
+    if row.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Request has already been processed",
+        )
 
     row.status = body.decision
     row.reply = body.reply.strip()
@@ -396,11 +416,25 @@ async def respond_to_request(
 
 
 @router.websocket("/ws/agent")
-async def agent_websocket(
-    websocket: WebSocket,
-    token: str = Query(...),
-) -> None:
-    """Persistent WebSocket channel pushing urgent commands to enrolled Windows Agent."""
+async def agent_websocket(websocket: WebSocket) -> None:
+    """Persistent WebSocket channel authenticated strictly via Authorization Bearer header (F-12).
+
+    Security rationale (F-12):
+    Rejecting `?token=` query parameters prevents device JWTs from leaking into
+    HTTP server access logs, proxy logs, or monitoring traces.
+    """
+    if "token" in websocket.query_params:
+        await websocket.close(code=4401)
+        return
+    authorization = websocket.headers.get("authorization") or ""
+    if not authorization.startswith("Bearer "):
+        await websocket.close(code=4401)
+        return
+    token = authorization[len("Bearer ") :].strip()
+    if not token:
+        await websocket.close(code=4401)
+        return
+
     settings: Settings = websocket.app.state.settings
     session_factory = websocket.app.state.session_factory
     db: Session = session_factory()

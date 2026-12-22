@@ -148,7 +148,9 @@ def test_retention_90_days_child_request_and_data_purge(app_and_settings, tmp_pa
     # Child submits more_time request, parent approves -> WS pushes add_time
     req_resp = sync.submit_request("more_time", "quota", "Con làm nốt bài tập toán")
     req_id = req_resp["request_id"]
-    with client.websocket_connect(f"/ws/agent?token={creds.access_token}") as ws:
+    with client.websocket_connect(
+        "/ws/agent", headers={"Authorization": f"Bearer {creds.access_token}"}
+    ) as ws:
         approve = client.post(
             f"/requests/{req_id}/respond",
             json={"decision": "approved", "minutes": 15, "reply": "Đồng ý 15 phút"},

@@ -36,10 +36,11 @@
 |---|---|---|
 | POST | `/auth/register` | `{email, password, display_name}` → `201 {user_id, email, role}` |
 | POST | `/auth/login` | `{email, password}` → Set-Cookie `ogk_session` + `{user_id, role, csrf_token}` |
-| POST | `/auth/logout` | Thu hồi phiên trên server (`sessions.revoked = true`) + xóa cookie |
+| POST | `/auth/logout` | Yêu cầu `X-CSRF-Token`; thu hồi phiên trên server (`sessions.revoked = true`) + xóa cookie |
 | GET | `/auth/me` | `{user_id, email, display_name, role, csrf_token}` |
 | POST | `/children` | `{name, age_group?: "6-11"}` → `201 {child_id, name, age_group, created_at}` |
 | GET | `/children` | `{children: [{child_id, name, age_group, policy_version, online_devices}]}` |
+| POST | `/children/{id}/child-view-token` | Yêu cầu `X-CSRF-Token` → `201 {child_id, child_view_token, expires_at}` (JWT chỉ-đọc `typ="child_view"` cho màn hình trẻ, F-13) |
 | POST | `/enroll/code` | `{child_id}` → `201 {code, child_id, expires_at}` (8 ký tự, hạn 10 phút, dùng 1 lần) |
 | GET | `/devices` | `{devices: [{device_id, child_id, hostname, online, last_seen_at, policy_version, revoked}]}` |
 | DELETE | `/devices/{id}` | Gỡ thiết bị, đặt `revoked=true`, thu hồi toàn bộ token & ghi `audit_log` |
@@ -61,11 +62,11 @@
 | GET | `/policy` | Policy JSON mới nhất đã đóng dấu `hmac` theo `secret_device` của thiết bị đang gọi |
 | POST | `/events` | `{events: [{idempotency_key, ts, device_id, child_id, type, subject, duration_sec, policy_id}]}` → `{accepted, duplicates}` |
 | POST | `/requests` | `{kind: "more_time"\|"unblock", subject, note}` → `201 {request_id, status: "pending"}` |
-| WS | `/ws/agent?token=<access_token>` | Server → Agent: `{"id":"...","cmd":"lock"\|"unlock"\|"add_time"\|"purge","minutes":15}` |
+| WS | `/ws/agent` (Header `Authorization: Bearer <access_token>`) | Server → Agent: `{"id":"...","cmd":"lock"\|"unlock"\|"add_time"\|"purge","minutes":15}` (từ chối `?token=` trên URL — F-12) |
 
 > **Lưu ý `secret_device`:** Lúc `/enroll`, server sinh khóa ngẫu nhiên 32 byte (encode base64url) trả về **1 lần duy nhất** cho Agent lưu bằng DPAPI/ACL. Trên server, khóa này được mã hóa bằng **AES-GCM** (khóa từ biến môi trường `OGK_MASTER_KEY`) khi lưu DB và lưu kèm `secret_hash` (SHA-256) để kiểm tra.
 
-### 2.3. Màn hình minh bạch cho trẻ (`child_view`)
+### 2.3. Màn hình minh bạch cho trẻ (`child_view`, Header `Authorization: Bearer <child_view_token | device_access_token>`, không dùng cookie phụ huynh — F-13)
 | Method | Path | Mô tả |
 |---|---|---|
 | GET | `/child-view/{child_id}/today` | Thời gian đã dùng hôm nay, top app/domain cấp 2, số lần bị chặn, ngôn ngữ thân thiện 6–11 tuổi |

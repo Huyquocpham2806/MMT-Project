@@ -5,8 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
+import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,6 +23,9 @@ from server.models import Child, Device, Parent
 
 # Argon2id is memory-hard, resisting GPU/ASIC brute-force attacks on leaked hashes.
 _password_hasher = PasswordHasher()
+# Precomputed dummy hash equalizes login response timing when email does not exist,
+# mitigating timing-based parent account enumeration.
+_DUMMY_PASSWORD_HASH = _password_hasher.hash("ogk-dummy-timing-equalizer-value")
 
 
 def ensure_utc(dt: datetime) -> datetime:
@@ -42,6 +46,11 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return _password_hasher.verify(password_hash, plain_password)
     except VerifyMismatchError:
         return False
+
+
+def dummy_verify_password(plain_password: str) -> None:
+    """Burn constant Argon2id work for unknown emails to resist timing enumeration."""
+    verify_password(plain_password, _DUMMY_PASSWORD_HASH)
 
 
 def sha256_hex(value: str) -> str:
@@ -76,10 +85,11 @@ def create_jwt(
     settings: Settings,
     ttl: timedelta,
 ) -> str:
-    """Mint a signed HS256 JWT with explicit token_type ('session'|'device_access'|'device_refresh').
+    """Mint a signed HS256 JWT with explicit token_type.
 
-    Explicit `typ` prevents token confusion (e.g., presenting a refresh token as
-    an access token or parent session).
+    Supported token types: 'session', 'child_view', 'device_access', 'device_refresh'.
+    Explicit `typ` prevents token confusion (e.g., presenting a read-only child_view
+    or refresh token as a parent session or device access token).
     """
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
@@ -146,23 +156,41 @@ def get_owned_device(db: Session, device_id: str, user: Parent) -> Device:
 
 
 class IpRateLimiter:
-    """Simple sliding-window per-IP rate limiter protecting auth & enroll endpoints."""
+    """Thread-safe sliding-window per-IP rate limiter with bounded memory."""
 
-    def __init__(self, max_requests: int = 30, window_sec: int = 60) -> None:
+    def __init__(
+        self,
+        max_requests: int = 30,
+        window_sec: int = 60,
+        max_tracked_ips: int = 10_000,
+    ) -> None:
         self.max_requests = max_requests
         self.window_sec = window_sec
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self.max_tracked_ips = max(1, max_tracked_ips)
+        # OrderedDict lets us evict the stalest IPs so spoofed-IP floods cannot OOM the server.
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
 
     def check(self, client_ip: str) -> None:
         """Raise HTTP 429 if client_ip exceeds max_requests within window_sec."""
         now = time.monotonic()
-        bucket = self._hits[client_ip]
         cutoff = now - self.window_sec
-        while bucket and bucket[0] < cutoff:
-            bucket.popleft()
-        if len(bucket) >= self.max_requests:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many requests, please try again later",
-            )
-        bucket.append(now)
+        with self._lock:
+            bucket = self._hits.get(client_ip)
+            if bucket is None:
+                if len(self._hits) >= self.max_tracked_ips:
+                    # Drop oldest tracked IP bucket first to enforce strict memory ceiling.
+                    self._hits.popitem(last=False)
+                bucket = deque()
+                self._hits[client_ip] = bucket
+            else:
+                self._hits.move_to_end(client_ip)
+
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many requests, please try again later",
+                )
+            bucket.append(now)

@@ -6,7 +6,7 @@ import json
 import secrets
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -25,8 +25,11 @@ from server.models import Child, Device, Parent, PolicyRecord, SessionRecord, ut
 from server.security import (
     IpRateLimiter,
     create_jwt,
+    dummy_verify_password,
     ensure_utc,
+    get_owned_child,
     hash_password,
+    verify_csrf,
     verify_password,
 )
 
@@ -54,18 +57,20 @@ def register(
 ) -> dict[str, str]:
     """Register a new parent account with Argon2id password hashing."""
     client_ip = request.client.host if request.client else "unknown"
-    _auth_limiter.check(client_ip)
+    limiter = getattr(request.app.state, "auth_limiter", _auth_limiter)
+    limiter.check(client_ip)
 
     normalized_email = body.email.strip().lower()
     existing = db.query(Parent).filter(Parent.email == normalized_email).first()
     if existing is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
 
+    display_name = body.display_name.strip() or normalized_email.split("@")[0]
     parent = Parent(
         id=f"par_{secrets.token_hex(6)}",
         email=normalized_email,
         password_hash=hash_password(body.password),
-        display_name=body.display_name.strip(),
+        display_name=display_name,
         role="parent",
     )
     db.add(parent)
@@ -84,13 +89,16 @@ def login(
 ) -> dict[str, str]:
     """Authenticate parent, enforce 5-attempt lockout, and issue HttpOnly session cookie."""
     client_ip = request.client.host if request.client else "unknown"
-    _auth_limiter.check(client_ip)
+    limiter = getattr(request.app.state, "auth_limiter", _auth_limiter)
+    limiter.check(client_ip)
 
     normalized_email = body.email.strip().lower()
     user = db.query(Parent).filter(Parent.email == normalized_email).first()
     now = utc_now()
 
     if user is None:
+        # Equalize Argon2id work to avoid leaking whether an email is registered.
+        dummy_verify_password(body.password)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     if user.locked_until and ensure_utc(user.locked_until) > now:
@@ -139,6 +147,16 @@ def login(
         samesite="lax",
         max_age=int(ttl.total_seconds()),
     )
+    # Non-HttpOnly CSRF cookie lets same-origin dashboard pages echo X-CSRF-Token;
+    # authoritative verification still checks SessionRecord.csrf_token on the server.
+    response.set_cookie(
+        key="csrf_token",
+        value=csrf_token,
+        httponly=False,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        max_age=int(ttl.total_seconds()),
+    )
     log_flow(_logger, 1, "server", f"Parent logged in: {user.id}")
     return {"user_id": user.id, "role": user.role, "csrf_token": csrf_token}
 
@@ -146,14 +164,17 @@ def login(
 @router.post("/auth/logout")
 def logout(
     response: Response,
+    x_csrf_token: str | None = Header(default=None),
     auth: tuple[SessionRecord, Parent] = Depends(get_current_session_and_user),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
-    """Revoke server-side session and clear session cookie."""
+    """Revoke server-side session after verifying CSRF token (prevents logout CSRF)."""
     session_record, user = auth
+    verify_csrf(x_csrf_token, session_record.csrf_token)
     session_record.revoked = True
     db.commit()
     response.delete_cookie("ogk_session")
+    response.delete_cookie("csrf_token")
     log_flow(_logger, 1, "server", f"Parent logged out: {user.id}")
     return {"status": "logged_out"}
 
@@ -268,3 +289,46 @@ def list_children(
             }
         )
     return {"children": results}
+
+
+@router.post("/children/{child_id}/child-view-token", status_code=status.HTTP_201_CREATED)
+def issue_child_view_token(
+    child_id: str,
+    request: Request,
+    user: Parent = Depends(require_parent_write),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, str]:
+    """Mint a scoped read-only JWT for /child-view/{child_id}/* (F-13 privilege isolation).
+
+    Security rationale:
+    Handing the child a dedicated `typ="child_view"` token allows them to inspect
+    their own usage summary and audit log (`credentials: 'omit'`) without exposing
+    the parent's cookie session or device credentials.
+    """
+    child = get_owned_child(db, child_id, user)
+    ttl = timedelta(hours=settings.child_view_token_ttl_hours)
+    expires_at = utc_now() + ttl
+    token = create_jwt(
+        subject=child.id,
+        token_type="child_view",
+        extra_claims={"role": "child_view", "parent_id": user.id},
+        settings=settings,
+        ttl=ttl,
+    )
+    client_ip = request.client.host if request.client else ""
+    record_audit(
+        db,
+        child_id=child.id,
+        who=user.display_name,
+        action="child_view_token_issued",
+        ip=client_ip,
+        new_val=f"ttl={settings.child_view_token_ttl_hours}h",
+    )
+    db.commit()
+    log_flow(_logger, 4, "server", f"Issued read-only child_view token for {child.id}")
+    return {
+        "child_id": child.id,
+        "child_view_token": token,
+        "expires_at": expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }

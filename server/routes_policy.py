@@ -16,6 +16,7 @@ from server.deps import (
     get_db,
     get_settings,
     record_audit,
+    require_child_view_access,
     require_device,
     require_parent_read,
     require_parent_write,
@@ -49,16 +50,21 @@ def update_policy(
     child = get_owned_child(db, child_id, user)
     current = _latest_policy_record(db, child.id)
     next_version = (current.version if current else 0) + 1
-    policy_id = current.id if current else f"pol_{secrets.token_hex(6)}"
+    if current is not None:
+        current_payload = json.loads(current.policy_json)
+        base_policy_id = str(current_payload.get("policy_id") or current.id).split(":v")[0]
+    else:
+        base_policy_id = f"pol_{secrets.token_hex(6)}"
 
+    actor = (body.set_by or "").strip() or user.display_name
     policy_dict = {
-        "policy_id": policy_id,
+        "policy_id": base_policy_id,
         "policy_version": next_version,
         "child_id": child.id,
         "age_group": body.age_group,
-        "set_by": user.display_name,
+        "set_by": actor,
         "set_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        **body.model_dump(),
+        **body.model_dump(exclude={"set_by"}),
     }
 
     old_summary = f"v{current.version}" if current else "none"
@@ -69,19 +75,19 @@ def update_policy(
 
     db.add(
         PolicyRecord(
-            id=f"{policy_id}_v{next_version}",
+            id=f"{base_policy_id}:v{next_version}",
             child_id=child.id,
             version=next_version,
             policy_json=json.dumps(policy_dict, ensure_ascii=False),
             hmac="",
-            set_by=user.display_name,
+            set_by=actor,
         )
     )
     client_ip = request.client.host if request.client else ""
     record_audit(
         db,
         child_id=child.id,
-        who=user.display_name,
+        who=actor,
         action="policy_updated",
         ip=client_ip,
         old_val=old_summary,
@@ -165,11 +171,8 @@ def get_audit_parent(
 
 @router.get("/child-view/{child_id}/audit")
 def get_audit_child_view(
-    child_id: str,
-    device: Device = Depends(require_device),
+    child_id: str = Depends(require_child_view_access),
     db: Session = Depends(get_db),
 ) -> dict[str, list[dict]]:
-    """Return the exact same audit trail to the enrolled child's device (NT5)."""
-    if device.child_id != child_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Child ID mismatch")
+    """Return the exact same audit trail to read-only child_view or enrolled device (NT5, F-13)."""
     return {"items": _fetch_audit_items(db, child_id)}

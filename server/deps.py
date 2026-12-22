@@ -8,7 +8,7 @@ from fastapi import Cookie, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from server.config import Settings
-from server.models import Device, Parent, SessionRecord, utc_now
+from server.models import Child, Device, Parent, SessionRecord, utc_now
 from server.security import decode_jwt, ensure_utc, verify_csrf
 
 
@@ -68,16 +68,28 @@ def get_current_session_and_user(
 def require_parent_read(
     auth: tuple[SessionRecord, Parent] = Depends(get_current_session_and_user),
 ) -> Parent:
-    """Require authenticated parent/admin for read-only endpoints."""
-    return auth[1]
+    """Require authenticated parent/admin role for parent read endpoints (RBAC)."""
+    user = auth[1]
+    # Explicitly block child_view or unknown roles from calling parent management endpoints.
+    if user.role not in ("parent", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Parent or admin role required",
+        )
+    return user
 
 
 def require_parent_write(
     x_csrf_token: str | None = Header(default=None),
     auth: tuple[SessionRecord, Parent] = Depends(get_current_session_and_user),
 ) -> Parent:
-    """Require authenticated parent/admin AND valid X-CSRF-Token on mutating endpoints."""
+    """Require authenticated parent/admin role AND valid X-CSRF-Token on mutating endpoints."""
     session_record, user = auth
+    if user.role not in ("parent", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Parent or admin role required",
+        )
     verify_csrf(x_csrf_token, session_record.csrf_token)
     return user
 
@@ -107,6 +119,51 @@ def require_device(
             detail="Device revoked or unknown",
         )
     return device
+
+
+def require_child_view_access(
+    child_id: str,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> str:
+    """Authorize read-only /child-view/* strictly via Bearer token (F-13 isolation).
+
+    Security rationale (F-13):
+    Never accept the parent's `ogk_session` cookie on `/child-view/*`. Requiring an
+    explicit read-only `child_view` JWT (or enrolled `device_access` JWT bound to
+    the same `child_id`) ensures a browser handed to the child does not carry
+    privileged parent session cookies.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Read-only child_view or device Bearer token required",
+        )
+    token = authorization[len("Bearer ") :].strip()
+    try:
+        payload = decode_jwt(token, expected_type="child_view", settings=settings)
+    except HTTPException:
+        device = require_device(authorization=authorization, db=db, settings=settings)
+        if device.child_id != child_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Child ID mismatch",
+            ) from None
+        return child_id
+
+    if payload.get("sub") != child_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Child ID mismatch",
+        )
+    child_exists = db.query(Child.id).filter(Child.id == child_id).first()
+    if child_exists is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Child profile not found",
+        )
+    return child_id
 
 
 def record_audit(

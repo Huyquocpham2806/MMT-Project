@@ -27,6 +27,11 @@ from common.tls import build_pinned_ssl_context, verify_pinned_cert_der
 
 _logger = get_logger("ogk.agent.sync")
 
+# CRYPTPROTECT_UI_FORBIDDEN (0x01) binds DPAPI credentials strictly to the running
+# LocalSystem / user account instead of CRYPTPROTECT_LOCAL_MACHINE (0x04), so a
+# Standard User child account on the same Windows host cannot decrypt device secrets.
+DPAPI_PROTECT_FLAGS = 0x01
+
 
 class PolicyVerificationError(RuntimeError):
     """Raised when a downloaded policy fails HMAC-SHA256 verification."""
@@ -58,7 +63,13 @@ def _dpapi_protect(data: bytes) -> bytes:
     out_blob = DATA_BLOB()
 
     if not crypt32.CryptProtectData(
-        ctypes.byref(in_blob), "OGKDeviceCreds", None, None, None, 0x04, ctypes.byref(out_blob)
+        ctypes.byref(in_blob),
+        "OGKDeviceCreds",
+        None,
+        None,
+        None,
+        DPAPI_PROTECT_FLAGS,
+        ctypes.byref(out_blob),
     ):
         raise OSError("Windows DPAPI CryptProtectData failed")
     try:
@@ -82,7 +93,13 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     out_blob = DATA_BLOB()
 
     if not crypt32.CryptUnprotectData(
-        ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        DPAPI_PROTECT_FLAGS,
+        ctypes.byref(out_blob),
     ):
         raise OSError("Windows DPAPI CryptUnprotectData failed")
     try:
@@ -203,6 +220,7 @@ class AgentSyncClient:
         self.store = LocalSyncStore(self.state_dir / "agent_sync.db")
         self.ca_cert_path = ca_cert_path
         self.pinned_cert_sha256 = pinned_cert_sha256
+        self._pin_verified = False
 
         ssl_ctx = build_pinned_ssl_context(ca_cert_path) if ca_cert_path else True
         self._owns_client = http_client is None
@@ -230,7 +248,13 @@ class AgentSyncClient:
         if not cert_der:
             raise RuntimeError("Server presented no TLS certificate")
         verify_pinned_cert_der(cert_der, self.pinned_cert_sha256)
+        self._pin_verified = True
         log_flow(_logger, 6, "agent", "TLS certificate pin verified OK")
+
+    def _ensure_server_pin(self) -> None:
+        """Verify pinned TLS certificate before sending HTTPS REST requests."""
+        if self.pinned_cert_sha256 and not self._pin_verified:
+            self.verify_server_pin()
 
     def close(self) -> None:
         """Close underlying HTTP client if created internally."""
@@ -263,6 +287,7 @@ class AgentSyncClient:
 
     def ping(self) -> dict[str, Any]:
         """L0 connectivity check with OGK Server."""
+        self._ensure_server_pin()
         resp = self.client.get(f"{self.server_url}/ping")
         resp.raise_for_status()
         data = resp.json()
@@ -271,6 +296,7 @@ class AgentSyncClient:
 
     def enroll(self, code: str, fingerprint: str, hostname: str) -> AgentCredentials:
         """Pair device using an 8-character parent-issued code and store secrets."""
+        self._ensure_server_pin()
         resp = self.client.post(
             f"{self.server_url}/enroll",
             json={"code": code, "fingerprint": fingerprint, "hostname": hostname},
@@ -292,6 +318,7 @@ class AgentSyncClient:
         """Rotate access/refresh tokens using stored refresh token."""
         if self.credentials is None:
             raise RuntimeError("Device is not enrolled")
+        self._ensure_server_pin()
         resp = self.client.post(
             f"{self.server_url}/token/refresh",
             json={"refresh_token": self.credentials.refresh_token},
@@ -304,6 +331,7 @@ class AgentSyncClient:
 
     def _request_with_refresh(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         """Execute authenticated device HTTP call, refreshing JWT once on 401."""
+        self._ensure_server_pin()
         resp = self.client.request(
             method, f"{self.server_url}{path}", headers=self._auth_headers(), **kwargs
         )
@@ -429,21 +457,54 @@ class AgentSyncClient:
         on_command: Callable[[dict[str, Any]], Awaitable[None]],
         stop_check: Callable[[], bool] | None = None,
     ) -> None:
-        """Maintain persistent WebSocket /ws/agent connection for <5s urgent commands."""
+        """Maintain persistent WebSocket /ws/agent connection using Bearer header (F-12).
+
+        Refreshes expired access tokens once on close code 4401 / HTTP 401 so
+        long-running Windows agents recover automatically after 15-minute JWT expiry.
+        """
         if self.credentials is None:
             raise RuntimeError("Device is not enrolled")
         self.verify_server_pin()
         ws_base = self.server_url.replace("https://", "wss://").replace("http://", "ws://")
-        ws_url = f"{ws_base}/ws/agent?token={self.credentials.access_token}"
+        ws_url = f"{ws_base}/ws/agent"
         ssl_ctx = build_pinned_ssl_context(self.ca_cert_path) if ws_base.startswith("wss://") else None
 
-        async with websockets.connect(ws_url, ssl=ssl_ctx) as ws:
-            log_flow(_logger, 5, "agent", "WebSocket connected to OGK Server")
-            async for raw in ws:
-                if stop_check and stop_check():
-                    break
-                cmd = json.loads(raw)
-                log_flow(_logger, 5, "agent", f"Received urgent command: {cmd.get('cmd')}")
-                if cmd.get("cmd") == "purge":
-                    self.store.purge_all()
-                await on_command(cmd)
+        for attempt in range(2):
+            headers = {"Authorization": f"Bearer {self.credentials.access_token}"}
+            try:
+                async with websockets.connect(
+                    ws_url,
+                    ssl=ssl_ctx,
+                    additional_headers=headers,
+                ) as ws:
+                    log_flow(_logger, 5, "agent", "WebSocket connected to OGK Server")
+                    async for raw in ws:
+                        if stop_check and stop_check():
+                            break
+                        cmd = json.loads(raw)
+                        log_flow(_logger, 5, "agent", f"Received urgent command: {cmd.get('cmd')}")
+                        if cmd.get("cmd") == "purge":
+                            self.store.purge_all()
+                        await on_command(cmd)
+                return
+            except websockets.exceptions.ConnectionClosed as exc:
+                close_code = exc.rcvd.code if exc.rcvd is not None else None
+                if attempt == 0 and close_code == 4401:
+                    log_flow(_logger, 5, "agent", "WS access token expired (4401); refreshing JWT")
+                    self.refresh_access_token()
+                    continue
+                raise
+            except websockets.exceptions.InvalidStatus as exc:
+                # ASGI/Uvicorn rejects pre-accept websocket.close(4401) as HTTP 403 on the wire.
+                # Refreshing once handles 15-minute access JWT expiry; revoked devices fail refresh.
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if attempt == 0 and status_code in (401, 403):
+                    log_flow(
+                        _logger,
+                        5,
+                        "agent",
+                        f"WS handshake rejected ({status_code}); refreshing JWT",
+                    )
+                    self.refresh_access_token()
+                    continue
+                raise
