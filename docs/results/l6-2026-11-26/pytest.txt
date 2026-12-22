@@ -1,0 +1,56 @@
+============================= test session starts =============================
+platform win32 -- Python 3.10.11, pytest-9.2.0, pluggy-1.7.0 -- C:\Users\LENOVOO\MMT-Project\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Users\LENOVOO\MMT-Project
+plugins: platformdirs-4.12.4
+collecting ... collected 46 items
+
+tests/test_check_domains.py::test_dns_packet_and_compressed_answer PASSED [  2%]
+tests/test_check_domains.py::test_nxdomain_is_blocked_but_servfail_is_error PASSED [  4%]
+tests/test_check_domains.py::test_wrong_transaction_and_truncation_are_rejected PASSED [  6%]
+tests/test_check_domains.py::test_timeout_and_upstream_nxdomain_are_inconclusive PASSED [  8%]
+tests/test_check_domains.py::test_full_measurement_and_education_false_positive PASSED [ 10%]
+tests/test_m4.py::test_nearest_rank_quantiles_and_insufficient_samples PASSED [ 13%]
+tests/test_m4.py::test_cpu_formula_and_reused_pid PASSED                 [ 15%]
+tests/test_m4.py::test_recording_preserves_partial_rows_and_refuses_overwrite PASSED [ 17%]
+tests/test_m4.py::test_cli_rejects_small_sample_and_unconfirmed_lock PASSED [ 19%]
+tests/test_m4.py::test_measurement_accepts_only_safe_fixture_domains[https://example.test/private] PASSED [ 21%]
+tests/test_m4.py::test_measurement_accepts_only_safe_fixture_domains[example.com] PASSED [ 23%]
+tests/test_m4.py::test_measurement_accepts_only_safe_fixture_domains[a..test] PASSED [ 26%]
+tests/test_m4.py::test_measurement_accepts_only_safe_fixture_domains[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.test] PASSED [ 28%]
+tests/test_m4.py::test_dns_records_30_per_mode_and_excludes_timeout PASSED [ 30%]
+tests/test_m4.py::test_resources_samples_do_not_prime_with_false_zero PASSED [ 32%]
+tests/test_m4.py::test_flow_requires_actual_correlated_evidence PASSED   [ 34%]
+tests/test_m4.py::test_http_acceptance_times_out_and_stale_baseline_is_rejected PASSED [ 36%]
+tests/test_m4.py::test_actual_observation_has_elapsed_time_and_evidence PASSED [ 39%]
+tests/test_tray.py::test_invisible_tray_stops_without_showing_notice PASSED [ 41%]
+tests/test_tray.py::test_visible_tray_shows_notice PASSED                [ 43%]
+tests/test_tray_l3.py::test_blocks_always_require_reason_and_rule_author PASSED [ 45%]
+tests/test_tray_l3.py::test_existing_tray_visibility_gate PASSED         [ 47%]
+tests/test_tray_l3.py::test_win32_idle_wraparound_without_capturing_input PASSED [ 50%]
+tests/test_tray_l3.py::test_lock_calls_win32_without_locking_real_session PASSED [ 52%]
+tests/test_tray_l3.py::test_warning_crossings_and_no_repetition PASSED   [ 54%]
+tests/test_tray_l3.py::test_grace_uses_monotonic_and_locks_only_once PASSED [ 56%]
+tests/test_tray_l3.py::test_extra_time_cancels_grace_and_rearms_warning PASSED [ 58%]
+tests/test_tray_l3.py::test_invalid_status_never_locks PASSED            [ 60%]
+tests/test_tray_l3.py::test_already_locked_session_does_not_lock_again PASSED [ 63%]
+tests/test_tray_l3.py::test_local_token_required_and_redirect_rejected PASSED [ 65%]
+tests/test_tray_l3.py::test_client_only_uses_contract_status_with_bearer PASSED [ 67%]
+tests/test_tray_l5.py::test_more_time_and_unblock_use_only_contract_fields PASSED [ 69%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[unknown--Em c\u1ea7n h\u1ecdc] PASSED [ 71%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[more_time-- ] PASSED [ 73%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[more_time--note2] PASSED [ 76%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[unblock-https://example.test/path-Em c\u1ea7n h\u1ecdc] PASSED [ 78%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[unblock-sub.example.test-Em c\u1ea7n h\u1ecdc] PASSED [ 80%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[unblock-example.test/private-Em c\u1ea7n h\u1ecdc] PASSED [ 82%]
+tests/test_tray_l5.py::test_invalid_input_sends_nothing[unblock-example.test-https://example.test/private] PASSED [ 84%]
+tests/test_tray_l5.py::test_post_to_local_service_reuses_bearer_and_utf8_json PASSED [ 86%]
+tests/test_tray_l5.py::test_success_means_service_received_not_parent_approved PASSED [ 89%]
+tests/test_tray_l5.py::test_send_failure_preserves_uncertainty_without_logging_child_note[error0] PASSED [ 91%]
+tests/test_tray_l5.py::test_send_failure_preserves_uncertainty_without_logging_child_note[error1] PASSED [ 93%]
+tests/test_tray_l5.py::test_send_failure_preserves_uncertainty_without_logging_child_note[error2] PASSED [ 95%]
+tests/test_tray_l5.py::test_send_failure_preserves_uncertainty_without_logging_child_note[error3] PASSED [ 97%]
+tests/test_tray_l5.py::test_missing_local_token_is_a_send_error PASSED   [100%]
+
+- generated xml file: C:\Users\LENOVOO\MMT-Project\docs\results\l6-2026-11-26\pytest.xml -
+============================= 46 passed in 0.23s ==============================

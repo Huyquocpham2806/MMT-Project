@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-26",
+  "classification": "browser smoke against tests/demo_server.mjs; synthetic data only",
+  "server_command": "node tests/demo_server.mjs 8765",
+  "banner_verified": "DEMO GIẢ LẬP",
+  "checks": {
+    "login_fake_account": "passed",
+    "pairing_code": "DEMO1234",
+    "save_policy_and_read_audit": "passed",
+    "day_total_fixture_minutes": 60,
+    "week_total_fixture_minutes": 420,
+    "approve_fixture_request": "passed",
+    "requests_remaining_after_approval": 1
+  },
+  "real_agent_contacted": false,
+  "real_device_locked": false,
+  "real_performance_samples": 0,
+  "notes": "UI and fixture connectivity only; does not validate enrollment, HMAC, enforcement, offline sync or measured latency"
+}

@@ -1,0 +1,13 @@
+{
+  "as_of": "2026-11-26",
+  "classification": "measurement plan, not performance results",
+  "reason": "Server and core Agent/sync/HMAC/DNS absent in this checkout; no real observer",
+  "measurements": [
+    {"name": "cpu_ram_idle", "status": "not_run", "real_samples": 0},
+    {"name": "cpu_ram_high", "status": "not_run", "real_samples": 0},
+    {"name": "dns_without_agent", "status": "not_run", "real_samples": 0},
+    {"name": "dns_with_agent", "status": "not_run", "real_samples": 0},
+    {"name": "policy_click_to_enforced", "status": "not_run", "real_samples": 0},
+    {"name": "lock_click_to_os_locked", "status": "not_run", "real_samples": 0}
+  ]
+}

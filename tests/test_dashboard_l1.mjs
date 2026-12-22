@@ -23,7 +23,7 @@ function element(tag = "div") {
   };
 }
 
-async function setup() {
+async function setup({ cookie = "csrf_token=local-test-token", contractEnvelopes = false, meCsrf = "" } = {}) {
   const ids = [
     "app-status", "auth-section", "family-section", "login-form", "register-form",
     "login-email", "register-email", "child-form", "child-select", "pair-button",
@@ -38,17 +38,18 @@ async function setup() {
   let devices = [];
   let children = [];
   const responses = {
-    "GET /children": () => children,
-    "GET /devices": () => devices,
-    "POST /auth/register": () => ({}),
-    "POST /auth/login": () => ({}),
+    "GET /auth/me": () => (meCsrf ? { user_id: "par_01", role: "parent", csrf_token: meCsrf } : null),
+    "GET /children": () => (contractEnvelopes ? { children } : children),
+    "GET /devices": () => (contractEnvelopes ? { devices } : devices),
+    "POST /auth/register": () => ({ user_id: "par_01", role: "parent" }),
+    "POST /auth/login": () => (contractEnvelopes ? { user_id: "par_01", role: "parent", csrf_token: "server-login-csrf" } : {}),
     "POST /auth/logout": () => null,
     "POST /children": (body) => { children = [{ child_id: "ch_01", name: body.name }]; return children[0]; },
     "POST /enroll/code": () => ({ code: "ABCD1234" }),
   };
   runInNewContext(script, {
     document: {
-      cookie: "csrf_token=local-test-token",
+      cookie,
       getElementById: (id) => elements.get(id),
       querySelector: () => null,
       createElement: (tag) => element(tag),
@@ -59,6 +60,7 @@ async function setup() {
       const handler = responses[`${options.method} ${path}`];
       assert.ok(handler, `Unexpected request: ${options.method} ${path}`);
       const result = handler(options.body && JSON.parse(options.body));
+      if (result === null && path === "/auth/me") return { ok: false, status: 404, json: async () => ({}) };
       return { ok: true, status: 200, json: async () => result };
     },
     Date: class extends Date { static now() { return now; } },
@@ -113,4 +115,29 @@ test("pairing code disappears after ten minutes", async () => {
   intervals.find((entry) => entry.ms === 1000).callback();
   assert.equal(elements.get("pair-result").hidden, true);
   assert.equal(elements.get("pair-code").textContent, "");
+});
+
+test("supports CONTRACT v1.0 envelopes, display_name registration, and in-memory CSRF from login and /auth/me", async () => {
+  const { elements, calls, setDevices } = await setup({ cookie: "", contractEnvelopes: true, meCsrf: "me-csrf-token" });
+  elements.get("register-form").values = { display_name: "Mẹ", email: "parent@example.test", password: "password1234" };
+  await elements.get("register-form").trigger("submit");
+  const regBody = JSON.parse(calls.find((call) => call.path === "/auth/register").options.body);
+  assert.equal(regBody.display_name, "Mẹ");
+
+  elements.get("login-form").values = { email: "parent@example.test", password: "password1234" };
+  await elements.get("login-form").trigger("submit");
+  setDevices([
+    { device_id: "dev_01", hostname: "Máy An", online: true, revoked: false },
+    { device_id: "dev_02", hostname: "Máy cũ", online: false, revoked: true },
+  ]);
+  await elements.get("refresh-devices").trigger("click");
+  assert.equal(elements.get("device-list").children[0].children[1].textContent, "Online");
+  assert.equal(elements.get("device-list").children[1].children[1].textContent, "Đã gỡ");
+
+  elements.get("child-form").values = { name: "Bé An" };
+  await elements.get("child-form").trigger("submit");
+  assert.equal(calls.find((call) => call.path === "/children" && call.options.method === "POST").options.headers["X-CSRF-Token"], "server-login-csrf");
+
+  await elements.get("logout-button").trigger("click");
+  assert.equal(calls.find((call) => call.path === "/auth/logout").options.headers["X-CSRF-Token"], "server-login-csrf");
 });
