@@ -7,7 +7,7 @@
 - Dùng VM/snapshot với tài khoản, tên trẻ và miền mẫu; đóng thông báo cá nhân. Không để token/mật khẩu/code thật xuất hiện trong video.
 - Hiện nhãn **DEMO GIẢ LẬP** khi dùng `node tests/demo_server.mjs 8765`. Mọi nút khóa trong fixture chỉ là phản hồi giả, không khóa OS.
 - Nếu Server/Agent thật đã ghép: dùng VM riêng, ghi build và evidence, tắt nguồn khóa cạnh tranh; có người mở khóa thủ công. Không khóa máy chính.
-- Chạy test, giữ [báo cáo thô](results/l6-2026-11-26/summary.json), [M4](M4_TUAN.md) và [5 kịch bản](L6_INTEGRATION.md) để giải thích. Chỉ đưa số M4 thật khi đã đo đủ mẫu.
+- Chạy test (`python tests/run_l6.py --out docs/results/<tên-đợt>`), giữ báo cáo thô mới nhất cùng [M4](M4_TUAN.md) và [5 kịch bản](L6_INTEGRATION.md) để giải thích. Chỉ đưa số M4 thật khi đã đo đủ mẫu.
 
 | Mốc | Hình/thao tác | Lời dẫn gợi ý | Giới hạn phải nói |
 |---|---|---|---|

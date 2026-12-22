@@ -5,16 +5,16 @@
 **Huy**: Server/đồng bộ/bảo mật. **Dương**: lõi Agent Windows/DNS. **Tuấn**: Dashboard/Tray/kiểm thử/tài liệu.
 Đọc [phân công](CHIA_VIEC.md), [quy tắc](AGENTS.md) và [hợp đồng](docs/CONTRACT.md).
 
-## Trạng thái nhánh `c/l6` (cập nhật 20/12/2026)
+## Trạng thái nhánh `main` (đã gộp đủ 3 khối A + B + C)
 
-Phần Khối C (Tuấn) đã hoàn thiện toàn bộ mã độc lập, khớp hợp đồng **CONTRACT v1.0** và vá **F-13**:
+Toàn bộ 3 khối kiến trúc đã được hợp nhất vào `main` qua PR #1–#4:
 
-- **Tray UI (`agent/tray/`):** gửi `POST /idle` (`{"idle_sec": <float>}`) kèm `X-OGK-Local-Token` + `Authorization: Bearer` mỗi chu kỳ poll 1 giây; nút *"Ứng dụng này ghi nhận gì về em"* gọi `GET /transparency` bất đồng bộ để hiển thị `today_summary` trực tiếp (có fallback an toàn khi offline).
-- **Dashboard (`dashboard/`):** hoàn thiện [integration.mjs](dashboard/integration.mjs) (`decodeChildren`, `decodeDevices`, `decodeAudit`, `decodeReport`, `decodeRequests`, `encodeResponse`), đồng bộ `csrf_token` từ `/auth/login` và `/auth/me` trong bộ nhớ JS (không dùng `localStorage`), hỗ trợ `display_name` + mật khẩu ≥ 10 ký tự khi đăng ký.
-- **Tách quyền `/child-view` (F-13):** màn hình trẻ dùng `createChildApi` chỉ cho phép `GET /child-view/...`, `credentials: 'omit'` (không gửi cookie phụ huynh), nhận mã xem chỉ-đọc trong bộ nhớ JS (từ chối `?token=` trên query string) và ẩn/khóa toàn bộ nút quản trị.
-- **Chưa chạy tích hợp toàn hệ thống trên nhánh này:** trong checkout `c/l6`, [server/](server/) chỉ có file giữ chỗ và lõi Agent (`service.py`, `timekeeper.py`, `appctl.py`, `dnsproxy.py`, `platform_win.py`, `sync.py`, `common/`) nằm ở các nhánh riêng của Huy (`b/l0-l1-mvp`) và Dương (`a/timekeeper`). Sau khi Huy merge cả 3 nhánh vào `main`, nhóm sẽ chạy [5 kịch bản tích hợp](docs/L6_INTEGRATION.md), `check_domains.py` thật, M4 (≥ 30 mẫu/nhóm), cài thử VM sạch ≤ 15 phút, tổng hợp báo cáo và quay video.
+- **Khối A — Windows Agent (`agent/`):** Windows Service `OGKAgent` (`service.py`), `timekeeper.py` (`time.monotonic()`, lịch 7×48, chống chỉnh lùi/tua giờ), `appctl.py` (tên + SHA-256 PE), `dnsproxy.py` (`127.0.0.1:53`, miễn chặn `111.gov.vn`/trường học, SafeSearch, lọc 6 nhóm `data/categories.csv`), `platform_win.py` (DPAPI User-scope, ACL, WTS lock, DNS watchdog).
+- **Khối B — Server & Đồng bộ (`server/`, `common/`, `agent/sync.py`):** FastAPI + SQLAlchemy + SQLite WAL, Argon2id, JWT HttpOnly + CSRF (kể cả `/auth/logout`), RBAC, chống IDOR ở tầng DB, atomic `/enroll`, HMAC-SHA256 policy, TLS Cert Pinning (REST & WS), WebSocket `/ws/agent` qua `Authorization: Bearer` (F-12), tách quyền chỉ-đọc `/child-view/*` qua `POST /children/{id}/child-view-token` (F-13), hàng đợi sự kiện offline 7 trường + `idempotency_key`, tự xóa 90 ngày, mount `dashboard/` kèm HTTP security headers.
+- **Khối C — Dashboard, Tray & Kiểm thử (`dashboard/`, `agent/tray/`, `data/`, `tests/`):** Giao diện responsive (không CDN, `Chart.js` cục bộ), đồng bộ CSRF trong bộ nhớ JS, `createChildApi` (`credentials: 'omit'`, từ chối `?token=`), Tray UI (`POST /idle`, `GET /transparency`, cảnh báo 10/5/1p + 60s ân hạn, gửi yêu cầu trẻ), công cụ đo M4 và bộ test tự động.
+- **Việc đo đạc thực địa còn lại trên VM Windows sạch:** chạy và lưu biên bản [5 kịch bản tích hợp](docs/L6_INTEGRATION.md), đo `tests/check_domains.py` + M4 thật (≥ 30 mẫu/nhóm), bấm giờ cài đặt VM sạch ≤ 15 phút, tổng hợp báo cáo và quay `demo/video.mp4`.
 
-Kết quả test tự động trên `c/l6`: **49/49 pytest, 38/38 Node**, không skip (Python 3.10.11, Node 24.11.1, Windows build 26200). [Bằng chứng đợt L6 gốc](docs/results/l6-2026-11-26/summary.json). Chưa chứng nhận Python 3.11 hoặc cài VM sạch có bấm giờ ≤ 15 phút.
+Chạy lại kiểm thử tự động trên `main` bằng `pytest` và `node --test tests/test_*.mjs` (hoặc `python tests/run_l6.py --out docs/results/<tên-đợt>` để lưu bằng chứng mới).
 
 ## Kế hoạch chuẩn bị trong 15 phút (VM Windows sạch)
 
@@ -115,8 +115,7 @@ node --test tests/test_dashboard_ping.mjs tests/test_dashboard_l1.mjs tests/test
 
 ## Chạy hệ thống đầy đủ
 
-Điểm vào Tray có sẵn là `python -m agent.tray`, cần `pystray`/`Pillow`/Tkinter và `OGK_LOCAL_TOKEN` do Service cấp trong môi trường phiên người dùng trẻ. Không chạy Tray dưới tài khoản `SYSTEM`, không gọi Tray rời là Agent đầy đủ, và không đưa token vào tài liệu/ảnh/command history/query URL.
+- **Máy Server (Linux/Windows):** cài `pip install -r server/requirements.txt`, đặt `OGK_JWT_SECRET` & `OGK_MASTER_KEY`, chạy `uvicorn server.main:app --host 0.0.0.0 --port 8000` (tự phục vụ luôn Dashboard tại `/`).
+- **Máy trẻ (Windows 10/11):** cài `pip install -r agent/requirements.txt pystray Pillow`, ghép đôi bằng `python -m agent.service --server-url http://<IP-Server>:8000 --enroll <MA_8_KY_TU>`, chạy Service (`python -m agent.service --dev ...` hoặc cài Windows Service `install`/`start`) và chạy Tray UI trong phiên User của trẻ (`python -m agent.tray` với `OGK_LOCAL_TOKEN`). Không chạy Tray dưới `SYSTEM` và không đưa token vào log/query URL.
 
-Sau khi Huy merge 3 nhánh (`a/timekeeper`, `b/l0-l1-mvp`, `c/l6`) vào `main`, nhóm sẽ chạy [5 kịch bản tích hợp](docs/L6_INTEGRATION.md), `tests/check_domains.py`, M4 và cài VM sạch có bấm giờ. Chỉ sau đó mới xác nhận mốc 15 phút, khóa ≤ 5s và purge.
-
-Tài liệu: [L6 và phần báo cáo](docs/L6_TUAN.md), [kịch bản video 6:30](docs/DEMO_SCRIPT.md), [L4–L5](docs/L4_L5_TUAN.md), [quyền riêng tư](docs/PRIVACY.md), [khai báo AI](docs/AI_USAGE.md).
+Tài liệu: [Hợp đồng giao tiếp](docs/CONTRACT.md), [Mô hình mối đe dọa](docs/THREATMODEL.md), [Quyền riêng tư](docs/PRIVACY.md), [5 kịch bản tích hợp](docs/L6_INTEGRATION.md), [Hướng dẫn đo M4](docs/M4_TUAN.md), [Kịch bản video 6:30](docs/DEMO_SCRIPT.md), [Khai báo AI](docs/AI_USAGE.md).

@@ -24,7 +24,7 @@ Ngày 26/11/2026: **0/5 kịch bản toàn hệ thống đã chạy**. Không bi
 
 **Tổng (20/12/2026): 38 Node + 49 pytest, 0 fail/skip.** Pytest có 37 hàm riêng sau gộp tham số, trong đó 10 hàm M4 và 1 wrapper chạy lại gate tray. Ngay khi bỏ M4 và wrapper vẫn còn **26 hàm Python logic sản phẩm/test DNS**, vượt tối thiểu 15; không cần dựa vào số ca tham số để đạt mốc. Điều này không thay thế unit test còn thiếu của phần Server/Agent hoặc 5 bài tích hợp thật sau khi merge cả 3 nhánh.
 
-Lệnh và output thô: [README](../README.md), [summary](results/l6-2026-11-26/summary.json), [pytest](results/l6-2026-11-26/pytest.txt), [JUnit](results/l6-2026-11-26/pytest.xml), [Node TAP](results/l6-2026-11-26/node.tap). Cấu hình thực: Python 3.10.11, Node 24.11.1, Windows build 26200; chưa chạy Python 3.11/VM sạch.
+Lệnh chạy và xuất bằng chứng mới nhất: xem [README](../README.md) và chạy `python tests/run_l6.py --out docs/results/<tên-đợt>` trên VM mục tiêu (Python 3.11 / Windows 10–11).
 
 ## IT01 — Ghép đôi và nhận luật
 
