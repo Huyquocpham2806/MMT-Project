@@ -110,6 +110,12 @@ async function loadDevices() {
     ui["device-list"].append(empty);
     return;
   }
+  const stateLabels = {
+    active: "Đang hoạt động",
+    idle: "Đang nghỉ (rảnh)",
+    grace: "Sắp khóa (60s ân hạn)",
+    locked: "Đang bị khóa",
+  };
   for (const device of devices) {
     const row = document.createElement("li");
     const label = document.createElement("span");
@@ -120,6 +126,23 @@ async function loadDevices() {
     state.textContent = revoked ? "Đã gỡ" : (online ? "Online" : "Offline");
     state.className = `device-state ${online ? "online" : "offline"}`;
     row.append(label, state);
+    if (!revoked && (typeof device.used_sec_today === "number" || stateLabels[device.state])) {
+      const meta = document.createElement("span");
+      meta.className = `device-meta${device.state === "locked" ? " locked" : ""}`;
+      const parts = [];
+      if (stateLabels[device.state]) parts.push(stateLabels[device.state]);
+      if (typeof device.used_sec_today === "number") {
+        parts.push(`Đã dùng ${(device.used_sec_today / 60).toFixed(1)} phút hôm nay`);
+      }
+      if (typeof device.policy_version === "number" && device.policy_version > 0) {
+        parts.push(`Luật v${device.policy_version}`);
+      }
+      if (Array.isArray(device.recent_apps) && device.recent_apps.length > 0) {
+        parts.push(`Gần đây: ${device.recent_apps.slice(0, 3).join(", ")}`);
+      }
+      meta.textContent = parts.join(" · ");
+      row.append(meta);
+    }
     ui["device-list"].append(row);
   }
 }

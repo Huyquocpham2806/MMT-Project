@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createApi, createChildApi } from '../dashboard/api.mjs';
 import { decodeReport } from '../dashboard/integration.mjs';
 import { deleteData, validateReport } from '../dashboard/report-model.mjs';
-import { mountReports } from '../dashboard/reports.mjs';
+import { mountLiveMonitor, mountReports } from '../dashboard/reports.mjs';
 import { dom, reportFixture } from './helpers/report-dom.mjs';
 
 async function page({ search = '', decode = data => data, failure = false } = {}) {
@@ -224,4 +224,54 @@ test('shared API requires CSRF on DELETE, sends session cookies, rejects HTTP er
   assert.equal(calls[0].options.body, undefined);
   const failed = createApi({ document, fetcher: async () => ({ ok: false, status: 403 }) });
   await assert.rejects(failed('/children/ch_01/data', 'DELETE'), /403/);
+});
+
+test('live monitor renders device state, real usage minutes, and recent subjects only for parent', async () => {
+  const document = dom();
+  document.getElementById('report-child').value = 'ch_01';
+  document.getElementById('auto-refresh').checked = false;
+  const calls = [];
+  const monitor = mountLiveMonitor({
+    document,
+    api: async path => {
+      calls.push(path);
+      return {
+        devices: [
+          {
+            device_id: 'dev_01',
+            child_id: 'ch_01',
+            hostname: 'WIN11-MINH',
+            online: true,
+            state: 'locked',
+            used_sec_today: 750,
+            policy_version: 3,
+            recent_apps: ['chrome.exe', 'charmap.exe'],
+            recent_domains: ['wikipedia.org'],
+            revoked: false,
+          },
+        ],
+      };
+    },
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  await monitor.start();
+  assert.deepEqual(calls, ['/devices']);
+  const container = document.getElementById('device-monitor');
+  assert.equal(container.children.length, 1);
+  const card = container.children[0];
+  assert.match(card.children[1].textContent, /12\.5 phút/);
+  assert.match(card.children[1].textContent, /v3/);
+  assert.match(card.children[2].children[0].textContent, /chrome\.exe, charmap\.exe/);
+  assert.match(card.children[2].children[1].textContent, /wikipedia\.org/);
+
+  // Child view must never query /devices.
+  const childCalls = [];
+  const childMonitor = mountLiveMonitor({
+    document: dom(),
+    search: '?view=child&child_id=ch_01',
+    api: async path => { childCalls.push(path); return { devices: [] }; },
+  });
+  await childMonitor.start();
+  assert.equal(childCalls.length, 0);
 });

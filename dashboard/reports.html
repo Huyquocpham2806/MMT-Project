@@ -34,7 +34,7 @@
       <select id="range"><option value="day">Hôm nay</option><option value="week">Tuần này</option></select>
     </div>
     <button id="refresh-report" type="button" disabled>Làm mới báo cáo</button>
-    <div class="report-shortcuts"><a href="#commands-panel" class="parent-only">Yêu cầu và điều khiển</a><p id="child-link-row" hidden><a id="child-link">Hôm nay em đã dùng gì →</a><br><span class="field-help parent-only">Lưu ý bảo mật: Mở trên thiết bị của trẻ hoặc đăng xuất tài khoản phụ huynh trước khi giao trình duyệt cho trẻ.</span></p></div>
+    <div class="report-shortcuts"><label class="parent-only auto-refresh-toggle"><input id="auto-refresh" type="checkbox" checked> Tự động cập nhật mỗi 10 giây</label><a href="#commands-panel" class="parent-only">Yêu cầu và điều khiển</a><p id="child-link-row" hidden><a id="child-link">Hôm nay em đã dùng gì →</a><br><span class="field-help parent-only">Lưu ý bảo mật: Mở trên thiết bị của trẻ hoặc đăng xuất tài khoản phụ huynh trước khi giao trình duyệt cho trẻ.</span></p></div>
   </section>
   <p id="report-status" class="status" role="status" aria-live="polite"></p>
   <section id="child-token-panel" class="panel" hidden>
@@ -49,8 +49,11 @@
     </form>
   </section>
   <section id="commands-panel" class="panel" hidden>
-    <h2>Lệnh khẩn và lời nhắn của con</h2>
-    <p>Server nhận lệnh chưa có nghĩa máy trẻ đã thực thi. Thời gian dưới 5 giây cần đo khi chạy đủ hệ thống.</p>
+    <h2>Trạng thái máy trẻ, lệnh khẩn và lời nhắn của con</h2>
+    <div id="device-monitor" class="device-monitor" aria-live="polite">
+      <p class="field-help">Đang tải trạng thái thiết bị của trẻ…</p>
+    </div>
+    <p>Lệnh khẩn được gửi qua WebSocket; trạng thái thiết bị phía trên sẽ tự cập nhật lại sau vài giây để phụ huynh xác nhận máy trẻ đã khóa hay mở.</p>
     <fieldset id="emergency-controls"><legend>Điều khiển thiết bị và phản hồi</legend>
       <div class="control-layout"><div>
       <div class="command-buttons">

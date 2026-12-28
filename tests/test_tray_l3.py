@@ -13,6 +13,8 @@ from agent.tray.l3 import (
     NoRedirect,
     block_explanation,
     fetch_transparency_text,
+    format_remaining_display,
+    format_state_badge,
     format_transparency,
     idle_seconds,
     lock_workstation,
@@ -46,8 +48,9 @@ def test_win32_idle_wraparound_without_capturing_input() -> None:
 
     user32.GetLastInputInfo.side_effect = last_input
     kernel32.GetTickCount.return_value = 1000
-    with patch("agent.tray.l3.os.name", "nt"), patch(
-        "agent.tray.l3.ctypes.WinDLL", side_effect=[user32, kernel32], create=True
+    with (
+        patch("agent.tray.l3.os.name", "nt"),
+        patch("agent.tray.l3.ctypes.WinDLL", side_effect=[user32, kernel32], create=True),
     ):
         assert idle_seconds() == 2
 
@@ -55,8 +58,9 @@ def test_win32_idle_wraparound_without_capturing_input() -> None:
 def test_lock_calls_win32_without_locking_real_session() -> None:
     user32 = Mock()
     user32.LockWorkStation.return_value = True
-    with patch("agent.tray.l3.os.name", "nt"), patch(
-        "agent.tray.l3.ctypes.WinDLL", return_value=user32, create=True
+    with (
+        patch("agent.tray.l3.os.name", "nt"),
+        patch("agent.tray.l3.ctypes.WinDLL", return_value=user32, create=True),
     ):
         lock_workstation()
     user32.LockWorkStation.assert_called_once_with()
@@ -198,9 +202,18 @@ def test_transparency_fetches_and_formats_live_today_summary() -> None:
     fallback = fetch_transparency_text(offline_client)
     assert PRIVACY in fallback
     assert "Chưa kết nối được dịch vụ OGK" in fallback
-    assert "https://" not in format_transparency(
-        {"today_summary": {"set_by": "https://bad.test"}}
-    )
+    assert "https://" not in format_transparency({"today_summary": {"set_by": "https://bad.test"}})
+
+
+def test_remaining_and_state_badge_formatting() -> None:
+    assert format_remaining_display(90) == "1 giờ 30 phút"
+    assert format_remaining_display(60) == "1 giờ"
+    assert format_remaining_display(15) == "15 phút"
+    assert format_remaining_display(0.5) == "30 giây"
+    assert format_remaining_display(10, state="locked") == "Đang tạm khóa"
+    assert format_state_badge("active") == ("Đang hoạt động", "ok")
+    assert format_state_badge("locked") == ("Đang tạm khóa", "danger")
+    assert format_state_badge("grace") == ("Sắp hết giờ (60s)", "warn")
 
 
 def load_tests(

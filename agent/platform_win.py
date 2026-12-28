@@ -19,6 +19,7 @@ import ctypes.wintypes
 import hashlib
 import hmac
 import logging
+import ntpath
 import os
 import re
 import secrets
@@ -485,19 +486,99 @@ def _is_trusted_logonui_process(info: dict[str, Any]) -> bool:
     exe_raw = info.get("exe")
     if not exe_raw:
         return False
-    try:
-        resolved = str(Path(str(exe_raw)).resolve(strict=False))
-    except OSError:
-        resolved = str(exe_raw)
-    norm_exe = os.path.normcase(os.path.normpath(resolved))
-    expected_sys32 = os.path.normcase(
-        os.path.normpath(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"))
-    )
-    if norm_exe != os.path.join(expected_sys32, "logonui.exe"):
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    if sys.platform == "win32":
+        try:
+            resolved = str(Path(str(exe_raw)).resolve(strict=False))
+        except OSError:
+            resolved = str(exe_raw)
+        norm_exe = os.path.normcase(os.path.normpath(resolved))
+        expected_exe = os.path.normcase(
+            os.path.normpath(os.path.join(sys_root, "System32", "logonui.exe"))
+        )
+    else:
+        norm_exe = ntpath.normcase(ntpath.normpath(str(exe_raw)))
+        expected_exe = ntpath.normcase(
+            ntpath.normpath(ntpath.join(sys_root, "System32", "logonui.exe"))
+        )
+    if norm_exe != expected_exe:
         return False
 
     username = str(info.get("username") or "").strip().lower()
     return username in ("nt authority\\system", "system") or username.endswith("\\system")
+
+
+class _WTSInfoExLevel1W(ctypes.Structure):
+    """Cau truc WTSINFOEX_LEVEL1_W dung layout SDK Windows (bao gom LARGE_INTEGER 8-byte)."""
+
+    _fields_ = [
+        ("SessionId", ctypes.c_uint32),
+        ("SessionState", ctypes.c_int32),
+        ("SessionFlags", ctypes.c_int32),
+        ("WinStationName", ctypes.c_uint16 * 33),
+        ("UserName", ctypes.c_uint16 * 21),
+        ("DomainName", ctypes.c_uint16 * 18),
+        ("LogonTime", ctypes.c_int64),
+        ("ConnectTime", ctypes.c_int64),
+        ("DisconnectTime", ctypes.c_int64),
+        ("LastInputTime", ctypes.c_int64),
+        ("CurrentTime", ctypes.c_int64),
+        ("IncomingBytes", ctypes.c_uint32),
+        ("OutgoingBytes", ctypes.c_uint32),
+        ("IncomingFrames", ctypes.c_uint32),
+        ("OutgoingFrames", ctypes.c_uint32),
+        ("IncomingCompressedBytes", ctypes.c_uint32),
+        ("OutgoingCompressedBytes", ctypes.c_uint32),
+    ]
+
+
+class _WTSInfoExLevelW(ctypes.Union):
+    """Union WTSINFOEX_LEVEL_W ben trong WTSINFOEXW."""
+
+    _fields_ = [("WTSInfoExLevel1", _WTSInfoExLevel1W)]
+
+
+class _WTSInfoExW(ctypes.Structure):
+    """Cau truc WTSINFOEXW chuan Win32 de tu dong can padding 4 byte tren Windows 64-bit.
+
+    Ly do sua loi: Tren Windows 64-bit, ``Data`` duoc can le 8 byte (offset 8) vi chua
+    ``LARGE_INTEGER``, nen ``SessionFlags`` nam o offset 16 (offset 12 la ``SessionState``,
+    co gia tri 0 = ``WTSActive`` khi man hinh dang mo). Doc sai offset 12 khien ham luon
+    tuong man hinh dang khoa, lam tat ca che do khoa lap 3s lan bo dem gio.
+    """
+
+    _fields_ = [
+        ("Level", ctypes.c_uint32),
+        ("Data", _WTSInfoExLevelW),
+    ]
+
+
+_WTS_SESSION_FLAGS_OFFSET = _WTSInfoExW.Data.offset + _WTSInfoExLevel1W.SessionFlags.offset
+
+
+def _parse_wts_info_ex_locked(raw_bytes: bytes) -> bool | None:
+    """Giai ma buffer WTSINFOEXW -> True (LOCK), False (UNLOCK), hoac None."""
+    if len(raw_bytes) < _WTS_SESSION_FLAGS_OFFSET + 4:
+        return None
+    if len(raw_bytes) >= ctypes.sizeof(_WTSInfoExW):
+        info = _WTSInfoExW.from_buffer_copy(raw_bytes)
+        if info.Level != 1:
+            return None
+        session_flags = int(info.Data.WTSInfoExLevel1.SessionFlags)
+    else:
+        level = int.from_bytes(raw_bytes[0:4], "little", signed=False)
+        if level != 1:
+            return None
+        session_flags = int.from_bytes(
+            raw_bytes[_WTS_SESSION_FLAGS_OFFSET : _WTS_SESSION_FLAGS_OFFSET + 4],
+            "little",
+            signed=True,
+        )
+    if session_flags == 0:  # WTS_SESSIONSTATE_LOCK (Win8/10/11)
+        return True
+    if session_flags == 1:  # WTS_SESSIONSTATE_UNLOCK
+        return False
+    return None
 
 
 def _query_wts_session_locked(session_id: int) -> bool | None:
@@ -524,19 +605,11 @@ def _query_wts_session_locked(session_id: int) -> bool | None:
         if not ok or not buf.value:
             return None
         try:
-            # WTSINFOEXW: Level (DWORD @0), Data.WTSINFOEX_LEVEL1_W:
-            # SessionId (DWORD @4), SessionState (DWORD @8), SessionFlags (LONG @12)
-            if returned.value < 16:
+            read_len = min(int(returned.value), ctypes.sizeof(_WTSInfoExW))
+            if read_len < _WTS_SESSION_FLAGS_OFFSET + 4:
                 return None
-            level = ctypes.c_uint32.from_address(buf.value).value
-            if level != 1:
-                return None
-            session_flags = ctypes.c_int32.from_address(buf.value + 12).value
-            if session_flags == 0:  # WTS_SESSIONSTATE_LOCK (Win8/10/11)
-                return True
-            if session_flags == 1:  # WTS_SESSIONSTATE_UNLOCK
-                return False
-            return None
+            raw_bytes = ctypes.string_at(buf.value, read_len)
+            return _parse_wts_info_ex_locked(raw_bytes)
         finally:
             wtsapi32.WTSFreeMemory(buf)
     except OSError:

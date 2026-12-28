@@ -183,6 +183,18 @@ def test_l1_enroll_code_expiry_reuse_and_agent_sync(test_app, tmp_path: Path) ->
     assert hb["policy_version"] == 1
     assert "server_ts" in hb
 
+    sync.queue_event("app_start", "chrome.exe", 0, "pol_test")
+    sync.queue_event("domain_query", "wikipedia.org", 0, "pol_test")
+    sync.flush_events()
+    devices = parent_client.get("/devices").json()["devices"]
+    assert len(devices) == 1
+    assert devices[0]["device_id"] == creds.device_id
+    assert devices[0]["online"] is True
+    assert devices[0]["state"] == "active"
+    assert devices[0]["used_sec_today"] == 120
+    assert devices[0]["recent_apps"] == ["chrome.exe"]
+    assert devices[0]["recent_domains"] == ["wikipedia.org"]
+
     policy = sync.fetch_and_verify_policy()
     assert policy["policy_version"] == 1
     assert sync.store.load_policy()["policy_version"] == 1

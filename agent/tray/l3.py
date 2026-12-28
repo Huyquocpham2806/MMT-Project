@@ -136,10 +136,7 @@ def _finite_non_negative(value: object) -> float | None:
 def format_transparency(report: object | None) -> str:
     """Render child-friendly transparency text plus live today_summary when available."""
     if not isinstance(report, dict):
-        return (
-            f"{PRIVACY}\n\n"
-            "(Chưa kết nối được dịch vụ OGK để tải thống kê trực tiếp hôm nay.)"
-        )
+        return f"{PRIVACY}\n\n(Chưa kết nối được dịch vụ OGK để tải thống kê trực tiếp hôm nay.)"
 
     lines = [PRIVACY]
     summary = report.get("today_summary")
@@ -181,22 +178,59 @@ def format_transparency(report: object | None) -> str:
             if isinstance(item, str) and item in _ALLOWED_COLLECTED_FIELDS
         ]
         if safe_fields:
-            lines.append(
-                f"\n7 trường dữ liệu hệ thống ghi nhận: {', '.join(safe_fields)}"
-            )
+            lines.append(f"\n7 trường dữ liệu hệ thống ghi nhận: {', '.join(safe_fields)}")
 
     return "\n".join(lines)
 
 
-def fetch_transparency_text(client: LocalClient | None = None) -> str:
-    """Read GET /transparency safely without logging tokens or crashing the UI."""
+def format_remaining_display(remaining_min: float, state: str | None = None) -> str:
+    """Format remaining screen time into friendly Vietnamese for children 6-11."""
+    if state == "locked":
+        return "Đang tạm khóa"
+    if (
+        isinstance(remaining_min, bool)
+        or not isinstance(remaining_min, (int, float))
+        or not math.isfinite(remaining_min)
+        or remaining_min <= 0
+    ):
+        return "0 phút"
+    total_sec = math.ceil(remaining_min * 60)
+    if total_sec < 60:
+        return f"{total_sec} giây"
+    total_min = math.ceil(remaining_min)
+    if total_min < 5:
+        mins, secs = divmod(total_sec, 60)
+        return f"{mins} phút {secs:02d} giây" if secs else f"{mins} phút"
+    hours, mins = divmod(total_min, 60)
+    if hours > 0:
+        return f"{hours} giờ {mins} phút" if mins else f"{hours} giờ"
+    return f"{total_min} phút"
+
+
+def format_state_badge(state: str | None) -> tuple[str, str]:
+    """Return (Vietnamese label, semantic tone) for the agent runtime state."""
+    mapping = {
+        "active": ("Đang hoạt động", "ok"),
+        "idle": ("Đang nghỉ (rảnh)", "muted"),
+        "grace": ("Sắp hết giờ (60s)", "warn"),
+        "locked": ("Đang tạm khóa", "danger"),
+    }
+    return mapping.get(str(state or "").strip().lower(), ("Đang kết nối…", "muted"))
+
+
+def fetch_transparency_report(client: LocalClient | None = None) -> dict | None:
+    """Fetch raw GET /transparency JSON safely without crashing UI or logging tokens."""
     try:
         active_client = client or LocalClient(os.environ.get("OGK_LOCAL_TOKEN", ""))
-        report = active_client.transparency()
-        return format_transparency(report)
+        return active_client.transparency()
     except (OSError, ValueError, HTTPException):
         LOGGER.warning("[L3][agent] Transparency summary unavailable")
-        return format_transparency(None)
+        return None
+
+
+def fetch_transparency_text(client: LocalClient | None = None) -> str:
+    """Read GET /transparency safely without logging tokens or crashing the UI."""
+    return format_transparency(fetch_transparency_report(client))
 
 
 def idle_seconds() -> float:
@@ -239,9 +273,7 @@ class Countdown:
         self.deadline: float | None = None
         self.locked = False
 
-    def update(
-        self, status: dict, now: float | None = None
-    ) -> tuple[str, list[str], bool]:
+    def update(self, status: dict, now: float | None = None) -> tuple[str, list[str], bool]:
         now = time.monotonic() if now is None else now
         remaining = status.get("remaining_min")
         if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
@@ -262,9 +294,7 @@ class Countdown:
         else:
             if self.deadline is None:
                 self.deadline = now + 60
-                notices.append(
-                    "Đã hết giờ. Em có 60 giây để lưu bài trước khi khóa máy."
-                )
+                notices.append("Đã hết giờ. Em có 60 giây để lưu bài trước khi khóa máy.")
             label = f"Lưu bài: còn {max(0, math.ceil(self.deadline - now))} giây"
         self.previous = remaining
         should_lock = (

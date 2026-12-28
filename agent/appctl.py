@@ -93,6 +93,52 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = (
     )
 )
 
+# Cac tien trinh nen he dieu hanh Windows (khong phai ung dung nguoi dung chu dong mo).
+# Van di qua evaluate_process() de chan neu bi gia mao/them vao blocklist, nhung khong
+# ghi app_start/app_stop de tranh lam nhieu Top 10 ung dung tren Dashboard cua phu huynh.
+BACKGROUND_TELEMETRY_IGNORE_NAMES: frozenset[str] = frozenset(
+    {
+        "aggregatorhost.exe",
+        "applicationframehost.exe",
+        "backgroundtaskhost.exe",
+        "compkgsrv.exe",
+        "crashpad_handler.exe",
+        "crossdeviceresume.exe",
+        "crossdeviceservice.exe",
+        "dashost.exe",
+        "dllhost.exe",
+        "elevation_service.exe",
+        "filecoauth.exe",
+        "gamebarpresencewriter.exe",
+        "googlecrashhandler.exe",
+        "googlecrashhandler64.exe",
+        "googleupdate.exe",
+        "lockapp.exe",
+        "microsoftedgeupdate.exe",
+        "mousocoreworker.exe",
+        "msedgewebview2.exe",
+        "onedrive.exe",
+        "phoneexperiencehost.exe",
+        "searchapp.exe",
+        "searchfilterhost.exe",
+        "searchhost.exe",
+        "searchprotocolhost.exe",
+        "shellexperiencehost.exe",
+        "smartscreen.exe",
+        "sppsvc.exe",
+        "startmenuexperiencehost.exe",
+        "systemsettingsbroker.exe",
+        "textinputhost.exe",
+        "tiworker.exe",
+        "trustedinstaller.exe",
+        "useroobebroker.exe",
+        "webviewhost.exe",
+        "widgets.exe",
+        "widgetservice.exe",
+        "wmiprvse.exe",
+    }
+)
+
 
 def _build_trusted_system_dirs() -> tuple[str, ...]:
     """Cac thu muc he thong Windows chi SYSTEM/Administrators moi co quyen ghi."""
@@ -702,7 +748,7 @@ class AppController:
                         policy.set_by,
                         reason,
                     )
-            else:
+            elif app_name and app_name not in BACKGROUND_TELEMETRY_IGNORE_NAMES:
                 running_allowed_apps.add(app_name)
 
         with self._lock:

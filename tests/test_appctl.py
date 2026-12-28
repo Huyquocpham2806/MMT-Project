@@ -424,3 +424,27 @@ def test_pe_overlay_append_and_oversized_padding_still_blocked_and_flush_duratio
     assert flushed[0]["type"] == "app_stop"
     assert flushed[0]["subject"] == "study.exe"
     assert flushed[0]["duration_sec"] == 120
+
+
+def test_background_os_noise_skipped_from_telemetry_but_still_enforced_if_blocked() -> None:
+    """Tien trinh nen OS khong lam nhieu Top 10 app nhung van bi chan neu nam trong blocklist."""
+    p_noise = FakeProcess(pid=7001, name="backgroundtaskhost.exe")
+    p_user = FakeProcess(pid=7002, name="chrome.exe")
+    p_blocked_noise = FakeProcess(pid=7003, name="dllhost.exe")
+
+    ctl = AppController(
+        device_id="dev_01",
+        policy=_make_policy(
+            app_rules={
+                "mode": "blocklist",
+                "items": [{"name": "dllhost.exe", "sha256": "", "reason": "Bị chặn thử nghiệm"}],
+            }
+        ),
+        process_iter_fn=lambda _attrs: [p_noise, p_user, p_blocked_noise],
+        own_pids={0, 4},
+    )
+    res = ctl.scan_once()
+    assert p_blocked_noise.terminated is True
+    started = [ev["subject"] for ev in res.events if ev["type"] == "app_start"]
+    assert started == ["chrome.exe"]
+    assert any(ev["type"] == "blocked_app" and ev["subject"] == "dllhost.exe" for ev in res.events)

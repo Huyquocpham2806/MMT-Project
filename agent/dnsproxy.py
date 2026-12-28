@@ -803,8 +803,10 @@ class DNSProxyServer:
         self.max_workers = max_workers
         self.enable_tcp = enable_tcp
         self._server: _PooledDNSUDPServer | None = None
+        self._ipv6_server: _PooledDNSUDPServer | None = None
         self._tcp_server: _PooledDNSTCPServer | None = None
         self._thread: threading.Thread | None = None
+        self._ipv6_thread: threading.Thread | None = None
         self._tcp_thread: threading.Thread | None = None
 
     @property
@@ -834,6 +836,25 @@ class DNSProxyServer:
             daemon=True,
         )
         self._thread.start()
+        # Neu dang lang nghe IPv4 loopback, mo them UDP IPv6 ::1 (best-effort) de
+        # khop voi cau hinh IPv6 DNS ::1 tren Windows (tranh timeout khi trinh duyet hoi IPv6).
+        if self.listen_host == "127.0.0.1" and socket.has_ipv6:
+            try:
+                self._ipv6_server = _PooledDNSUDPServer(
+                    ("::1", self.bound_port),
+                    self.engine,
+                    max_workers=max(8, self.max_workers // 2),
+                )
+                self._ipv6_thread = threading.Thread(
+                    target=self._ipv6_server.serve_forever,
+                    kwargs={"poll_interval": 0.2},
+                    name="ogk-dnsproxy-udp6",
+                    daemon=True,
+                )
+                self._ipv6_thread.start()
+            except OSError:
+                self._ipv6_server = None
+                self._ipv6_thread = None
         if self.enable_tcp:
             self._tcp_server = _PooledDNSTCPServer(
                 (self.listen_host, self.bound_port),
@@ -862,6 +883,10 @@ class DNSProxyServer:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+        if self._ipv6_server is not None:
+            self._ipv6_server.shutdown()
+            self._ipv6_server.server_close()
+            self._ipv6_server = None
         if self._tcp_server is not None:
             self._tcp_server.shutdown()
             self._tcp_server.server_close()
@@ -869,6 +894,9 @@ class DNSProxyServer:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        if self._ipv6_thread is not None:
+            self._ipv6_thread.join(timeout=3.0)
+            self._ipv6_thread = None
         if self._tcp_thread is not None:
             self._tcp_thread.join(timeout=3.0)
             self._tcp_thread = None

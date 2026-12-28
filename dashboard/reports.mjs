@@ -154,11 +154,152 @@ export function mountReports({
   return { start, load, remove };
 }
 
+export function mountLiveMonitor({
+  document, api = requestJson, search = '',
+  setIntervalFn = globalThis.setInterval,
+  clearIntervalFn = globalThis.clearInterval,
+  setTimeoutFn = globalThis.setTimeout,
+  onAutoRefresh = null,
+} = {}) {
+  const $ = id => document.getElementById(id);
+  const childView = new URLSearchParams(search).get('view') === 'child';
+  let timer = null;
+  let generation = 0;
+
+  const stateLabels = {
+    active: ['Đang hoạt động', 'online'],
+    idle: ['Đang nghỉ (rảnh)', 'idle'],
+    grace: ['Sắp khóa (60s ân hạn)', 'grace'],
+    locked: ['Đang bị khóa', 'locked'],
+  };
+
+  function formatMinutes(sec) {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '0.0 phút';
+    return `${(sec / 60).toFixed(1)} phút`;
+  }
+
+  function renderDevices(devices) {
+    const container = $('device-monitor');
+    if (!container) return;
+    container.replaceChildren();
+    if (!devices.length) {
+      const empty = document.createElement('p');
+      empty.className = 'field-help';
+      empty.textContent = 'Chưa có thiết bị nào ghép với hồ sơ này.';
+      container.append(empty);
+      return;
+    }
+    for (const dev of devices) {
+      const card = document.createElement('article');
+      card.className = `live-device-card${dev.state === 'locked' ? ' is-locked' : ''}`;
+
+      const top = document.createElement('div');
+      top.className = 'live-device-head';
+      const name = document.createElement('strong');
+      name.textContent = dev.hostname || dev.device_id;
+
+      const badges = document.createElement('div');
+      badges.className = 'live-badges';
+      const conn = document.createElement('span');
+      conn.className = `device-state ${dev.online ? 'online' : 'offline'}`;
+      conn.textContent = dev.online ? 'Online' : 'Offline';
+      badges.append(conn);
+
+      const [stateText, stateClass] = stateLabels[dev.state] || ['Chưa rõ', 'offline'];
+      const mode = document.createElement('span');
+      mode.className = `device-state ${stateClass}`;
+      mode.textContent = stateText;
+      badges.append(mode);
+      top.append(name, badges);
+
+      const metrics = document.createElement('p');
+      metrics.className = 'live-metrics';
+      const usedText = `Thời gian thực hôm nay: ${formatMinutes(dev.used_sec_today)}`;
+      const policyText = typeof dev.policy_version === 'number' ? `Luật đang chạy: v${dev.policy_version}` : '';
+      metrics.textContent = [usedText, policyText].filter(Boolean).join(' · ');
+
+      const activity = document.createElement('div');
+      activity.className = 'live-activity';
+      const apps = Array.isArray(dev.recent_apps) ? dev.recent_apps : [];
+      const domains = Array.isArray(dev.recent_domains) ? dev.recent_domains : [];
+
+      const appLine = document.createElement('p');
+      appLine.textContent = apps.length
+        ? `Ứng dụng vừa/đang mở (5p gần nhất): ${apps.join(', ')}`
+        : 'Ứng dụng vừa/đang mở: chưa ghi nhận hoạt động mới.';
+      const domainLine = document.createElement('p');
+      domainLine.textContent = domains.length
+        ? `Tên miền vừa truy cập (10p gần nhất): ${domains.join(', ')}`
+        : 'Tên miền vừa truy cập: chưa có truy vấn DNS qua OGK.';
+      activity.append(appLine, domainLine);
+
+      card.append(top, metrics, activity);
+      container.append(card);
+    }
+  }
+
+  async function refreshDevices() {
+    if (childView) return;
+    const childId = $('report-child')?.value;
+    if (!childId) return;
+    const version = ++generation;
+    try {
+      const raw = await api('/devices');
+      if (version !== generation) return;
+      const list = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? raw.devices : null);
+      if (!Array.isArray(list)) return;
+      const matched = list.filter(d => !d.revoked && d.child_id === childId);
+      renderDevices(matched);
+    } catch {
+      // Keep last known monitor card on transient errors.
+    }
+  }
+
+  function stopAuto() {
+    if (timer !== null && typeof clearIntervalFn === 'function') {
+      clearIntervalFn(timer);
+      timer = null;
+    }
+  }
+
+  function startAuto() {
+    stopAuto();
+    const toggle = $('auto-refresh');
+    if (childView || (toggle && !toggle.checked) || typeof setIntervalFn !== 'function') return;
+    timer = setIntervalFn(() => {
+      refreshDevices();
+      if (typeof onAutoRefresh === 'function') onAutoRefresh();
+    }, 10000);
+  }
+
+  async function start() {
+    if (childView) return;
+    $('report-child')?.addEventListener('change', refreshDevices);
+    $('refresh-report')?.addEventListener('click', refreshDevices);
+    $('auto-refresh')?.addEventListener('change', startAuto);
+    for (const id of ['lock-now', 'unlock-now', 'add-time']) {
+      $(id)?.addEventListener('click', () => {
+        if (typeof setTimeoutFn === 'function') setTimeoutFn(refreshDevices, 2000);
+      });
+    }
+    await refreshDevices();
+    startAuto();
+  }
+
+  return { start, refreshDevices, stopAuto };
+}
+
 if (typeof document !== 'undefined') {
   const options = {
     document, search: location.search, hash: location.hash, history, location,
   };
   const controls = mountControls(options);
-  await mountReports({ ...options, onDeleted: controls.clear }).start();
+  const reports = mountReports({ ...options, onDeleted: controls.clear });
+  const monitor = mountLiveMonitor({
+    ...options,
+    onAutoRefresh: () => Promise.all([reports.load(), controls.loadRequests()]),
+  });
+  await reports.start();
   await controls.start();
+  await monitor.start();
 }

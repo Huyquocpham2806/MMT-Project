@@ -87,7 +87,7 @@ _IPC_REQUEST_LIMIT = 10
 _IPC_IDLE_LIMIT = 120
 _IPC_RATE_WINDOW_SEC = 60.0
 _IPC_SOCKET_TIMEOUT_SEC = 5.0
-_APP_CHECKPOINT_INTERVAL_SEC = 300.0
+_APP_CHECKPOINT_INTERVAL_SEC = 30.0
 _WTS_SESSION_LOCK = 0x7
 _WTS_SESSION_UNLOCK = 0x8
 
@@ -726,6 +726,7 @@ class OGKAgentCore:
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._sync_now_event = threading.Event()
         self.stop_reason: str = ""
 
         # Xac dinh device_id uu tien tu credentials da ghep doi.
@@ -1026,9 +1027,11 @@ class OGKAgentCore:
         if cmd == "lock":
             self._last_lock_attempt_mono = self._monotonic_fn()
             self._lock_workstation_fn()
+            self._sync_now_event.set()
         elif cmd in ("unlock", "add_time"):
             self._last_lock_attempt_mono = None
             self.persist_runtime_state()
+            self._sync_now_event.set()
         return events
 
     def persist_runtime_state(self) -> None:
@@ -1405,11 +1408,13 @@ class OGKAgentCore:
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._sync_now_event.clear()
             try:
                 self.sync_once()
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("[L1][agent ] Heartbeat/sync failed (staying offline): %s", exc)
-            self._stop_event.wait(self.config.heartbeat_interval_sec)
+            # Cho chu ky heartbeat hoac thuc day ngay khi co lenh khan (lock/unlock/add_time).
+            self._sync_now_event.wait(timeout=self.config.heartbeat_interval_sec)
 
     def _ws_loop(self) -> None:
         if self.sync_client is None:
@@ -1476,6 +1481,7 @@ class OGKAgentCore:
         if not self.stop_reason:
             self.stop_reason = reason
         self._stop_event.set()
+        self._sync_now_event.set()
 
     def wait_until_stopped(self, timeout: float | None = None) -> bool:
         """Cho den khi Service nhan tin hieu dung."""
@@ -1663,6 +1669,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pin-sha256", default="", help="SHA-256 fingerprint chung chi Server")
     parser.add_argument("--ipc-port", type=int, default=LOCAL_IPC_PORT)
     parser.add_argument("--dns-port", type=int, default=5353)
+    parser.add_argument(
+        "--manage-system-dns",
+        action="store_true",
+        help="Tu dong tro DNS card mang Windows ve 127.0.0.1 (can Admin + --dns-port 53)",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=15.0,
+        help="Chu ky dong bo heartbeat/su kien o che do --dev (giay, toi thieu 5s)",
+    )
     parser.add_argument("--no-dns-proxy", action="store_true")
     parser.add_argument("--no-tray-check", action="store_true")
     parser.add_argument("--ping", action="store_true", help="L0: kiem tra /ping toi Server")
@@ -1717,6 +1734,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if parsed.dev:
+        if parsed.manage_system_dns and parsed.dns_port != 53:
+            LOGGER.warning(
+                "[L3][agent ] --manage-system-dns thuong can --dns-port 53 (hien tai=%d)",
+                parsed.dns_port,
+            )
+        if parsed.manage_system_dns and sys.platform == "win32" and not is_current_process_admin():
+            LOGGER.warning(
+                "[L3][agent ] --manage-system-dns can PowerShell quyen Administrator de dat DNS 127.0.0.1"
+            )
         sync_client = _build_sync_client(
             parsed.server_url,
             data_dir,
@@ -1729,6 +1755,9 @@ def main(argv: list[str] | None = None) -> int:
                 ipc_port=parsed.ipc_port,
                 enable_dns_proxy=not parsed.no_dns_proxy,
                 dns_listen_port=parsed.dns_port,
+                dns_enable_tcp=bool(parsed.manage_system_dns),
+                manage_system_dns=bool(parsed.manage_system_dns),
+                heartbeat_interval_sec=max(5.0, float(parsed.heartbeat_interval)),
                 enforce_tray_presence=not parsed.no_tray_check,
             ),
             sync_client=sync_client,

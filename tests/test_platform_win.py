@@ -256,3 +256,30 @@ def test_spoofed_logonui_cannot_fake_lock_and_ipv6_multi_interface_dns() -> None
     assert any("ipv6" in c and "::1" in c for c in cmds)
     assert flush_dns_cache(runner=fake_runner) is True
     assert cmds[-1] == ["ipconfig", "/flushdns"]
+
+
+def test_wts_info_ex_struct_parses_session_flags_without_state_offset_bug() -> None:
+    """Xac minh WTSINFOEXW doc dung SessionFlags (offset 16 tren 64-bit), khong doc nham SessionState."""
+    from agent.platform_win import _parse_wts_info_ex_locked, _WTSInfoExW
+
+    # Khi man hinh dang mo tren Windows 64-bit: SessionState=0 (WTSActive), SessionFlags=1 (UNLOCK).
+    unlocked = _WTSInfoExW()
+    unlocked.Level = 1
+    unlocked.Data.WTSInfoExLevel1.SessionId = 1
+    unlocked.Data.WTSInfoExLevel1.SessionState = 0
+    unlocked.Data.WTSInfoExLevel1.SessionFlags = 1
+    assert _parse_wts_info_ex_locked(bytes(unlocked)) is False
+
+    # Khi man hinh bi khoa: SessionFlags=0 (LOCK).
+    locked = _WTSInfoExW()
+    locked.Level = 1
+    locked.Data.WTSInfoExLevel1.SessionId = 1
+    locked.Data.WTSInfoExLevel1.SessionState = 0
+    locked.Data.WTSInfoExLevel1.SessionFlags = 0
+    assert _parse_wts_info_ex_locked(bytes(locked)) is True
+
+    # Unknown flag (-1) -> None de fallback sang kiem tra khac.
+    unknown = _WTSInfoExW()
+    unknown.Level = 1
+    unknown.Data.WTSInfoExLevel1.SessionFlags = -1
+    assert _parse_wts_info_ex_locked(bytes(unknown)) is None

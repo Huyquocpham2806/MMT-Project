@@ -29,7 +29,15 @@ from server.deps import (
     require_parent_read,
     require_parent_write,
 )
-from server.models import CommandRecord, Device, EnrollCode, Parent, PolicyRecord, utc_now
+from server.models import (
+    CommandRecord,
+    Device,
+    EnrollCode,
+    EventRecord,
+    Parent,
+    PolicyRecord,
+    utc_now,
+)
 from server.routes_realtime import ws_manager
 from server.security import (
     IpRateLimiter,
@@ -202,13 +210,11 @@ def refresh_device_token(
     limiter.check(client_ip)
     payload = decode_jwt(body.refresh_token, expected_type="device_refresh", settings=settings)
     device_id = payload.get("sub")
-    device = (
-        db.query(Device)
-        .filter(Device.id == device_id, Device.revoked.is_(False))
-        .first()
-    )
+    device = db.query(Device).filter(Device.id == device_id, Device.revoked.is_(False)).first()
     if device is None or device.refresh_token_hash != sha256_hex(body.refresh_token):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token"
+        )
 
     access_token, new_refresh = _issue_device_tokens(device, settings)
     device.refresh_token_hash = sha256_hex(new_refresh)
@@ -221,13 +227,42 @@ def list_devices(
     user: Parent = Depends(require_parent_read),
     db: Session = Depends(get_db),
 ) -> dict[str, list[dict]]:
-    """List all devices belonging to the authenticated parent."""
+    """List all devices belonging to the authenticated parent with live status & recent subjects."""
     query = db.query(Device)
     if user.role != "admin":
         query = query.filter(Device.parent_id == user.id)
     devices = query.all()
 
-    online_cutoff = utc_now() - timedelta(seconds=150)
+    now = utc_now()
+    online_cutoff = now - timedelta(seconds=150)
+    app_cutoff = now - timedelta(minutes=5)
+    domain_cutoff = now - timedelta(minutes=10)
+    device_ids = [d.id for d in devices if not d.revoked]
+
+    recent_apps_map: dict[str, list[str]] = {did: [] for did in device_ids}
+    recent_domains_map: dict[str, list[str]] = {did: [] for did in device_ids}
+    if device_ids:
+        recent_rows = (
+            db.query(EventRecord.device_id, EventRecord.type, EventRecord.subject, EventRecord.ts)
+            .filter(
+                EventRecord.device_id.in_(device_ids),
+                EventRecord.ts >= domain_cutoff,
+                EventRecord.type.in_(("app_start", "app_stop", "domain_query")),
+            )
+            .order_by(EventRecord.ts.desc(), EventRecord.id.desc())
+            .limit(400)
+            .all()
+        )
+        for dev_id, ev_type, subject, ev_ts in recent_rows:
+            if ev_type in ("app_start", "app_stop") and ensure_utc(ev_ts) >= app_cutoff:
+                bucket = recent_apps_map[dev_id]
+                if subject not in bucket and len(bucket) < 6:
+                    bucket.append(subject)
+            elif ev_type == "domain_query":
+                bucket = recent_domains_map[dev_id]
+                if subject not in bucket and len(bucket) < 6:
+                    bucket.append(subject)
+
     return {
         "devices": [
             {
@@ -245,6 +280,10 @@ def list_devices(
                     else None
                 ),
                 "policy_version": d.policy_version,
+                "used_sec_today": d.used_sec_today,
+                "state": d.state,
+                "recent_apps": recent_apps_map.get(d.id, []),
+                "recent_domains": recent_domains_map.get(d.id, []),
                 "revoked": d.revoked,
             }
             for d in devices

@@ -107,13 +107,18 @@ button:disabled { font-weight: 500; }
 .inline-form button { flex-shrink: 0; }
 .profiles-panel > label { margin-block-end: 8px; }
 .device-list { padding: 0; margin: 0; list-style: none; }
-.device-list li { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-block: 16px; border-block-start: 1px solid var(--line); }
-.device-list li > span:first-child { overflow-wrap: anywhere; }
+.device-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; padding-block: 16px; border-block-start: 1px solid var(--line); }
+.device-list li > span:first-child { overflow-wrap: anywhere; font-weight: 600; }
 .device-list:not(:has(.device-state)) { color: var(--muted); }
+.device-meta { flex-basis: 100%; font-size: 13px; color: var(--muted); }
+.device-meta.locked { color: #9c2b23; font-weight: 600; }
 .device-state { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; }
 .device-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .device-state.online { color: #245638; background: #e2eedb; }
 .device-state.offline { color: #6e552b; background: #f5edda; }
+.device-state.idle { color: #4e5d52; background: #e8ede7; }
+.device-state.grace { color: #8c4b0e; background: #fef0d6; }
+.device-state.locked { color: #9c2b23; background: #fde6e4; }
 .pair-result { padding: 20px; margin-block-start: 20px; border-radius: 10px; border: 1px solid #c3d8b8; background: #edf5e8; }
 .pair-result p { margin-block: 4px; font-size: 14px; }
 .pair-code { display: block; font-family: Consolas, monospace; font-size: clamp(28px, 4vw, 38px); letter-spacing: 0.12em; overflow-wrap: anywhere; }
@@ -164,8 +169,18 @@ textarea[name="apps"] { font-family: Consolas, monospace; font-size: 14px; }
 #audit-refresh { margin-block-end: 16px; }
 .report-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 16px; }
 .report-toolbar label { margin-block-end: 8px; }
-.report-shortcuts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 12px 24px; font-size: 14px; }
+.report-shortcuts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; font-size: 14px; }
 .report-shortcuts p { margin: 0; }
+.auto-refresh-toggle { font-size: 14px; color: var(--ink); }
+.device-monitor { display: grid; gap: 12px; margin-block: 12px 20px; }
+.live-device-card { padding: 16px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--soft); }
+.live-device-card.is-locked { border-color: #e6b3ae; background: #fdf3f2; }
+.live-device-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-block-end: 8px; }
+.live-device-head strong { font-size: 16px; color: var(--ink); }
+.live-badges { display: flex; flex-wrap: wrap; gap: 8px; }
+.live-metrics { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--primary); font-variant-numeric: tabular-nums; }
+.live-device-card.is-locked .live-metrics { color: #9c2b23; }
+.live-activity p { margin: 4px 0 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 #commands-panel > p { max-width: 72ch; font-size: 14px; color: var(--muted); }
 #emergency-controls { border: 0; padding: 0; }
 #emergency-controls > legend { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
