@@ -276,3 +276,127 @@ def test_lock_overlay_mode_defers_os_lock_when_tray_alive_and_falls_back_if_tray
     # 3. Phu huynh bam Mo khoa -> quay ve active ngay.
     core.handle_command({"id": "cmd_ov_2", "cmd": "unlock", "set_by": "Mẹ"})
     assert core.get_local_status()["state"] == "active"
+
+
+def test_parent_approving_unblock_request_automatically_unblocks_domain_and_app(
+    tmp_path: Path,
+) -> None:
+    """Tre xin mo chan facebook.com & charmap.exe -> phu huynh bam Dong y -> tu dong cap nhat Policy & mo chan that."""
+    import secrets
+
+    from fastapi.testclient import TestClient
+
+    from agent.sync import AgentSyncClient
+    from common.schemas import default_schedule_6_11
+    from server.config import Settings
+    from server.main import create_app
+
+    app = create_app(
+        settings=Settings(
+            env="test",
+            database_url=f"sqlite:///{tmp_path / 'unblock_e2e.db'}",
+            jwt_secret=secrets.token_urlsafe(32),
+            master_key=secrets.token_bytes(32),
+            cookie_secure=False,
+        )
+    )
+    parent = TestClient(app)
+    assert (
+        parent.post(
+            "/auth/register",
+            json={
+                "email": "unblock@example.test",
+                "password": "SafePassword2026",
+                "display_name": "Mẹ",
+            },
+        ).status_code
+        == 201
+    )
+    csrf = parent.post(
+        "/auth/login",
+        json={"email": "unblock@example.test", "password": "SafePassword2026"},
+    ).json()["csrf_token"]
+    child_id = parent.post(
+        "/children", json={"name": "Bé Minh"}, headers={"X-CSRF-Token": csrf}
+    ).json()["child_id"]
+    code = parent.post(
+        "/enroll/code", json={"child_id": child_id}, headers={"X-CSRF-Token": csrf}
+    ).json()["code"]
+
+    sync = AgentSyncClient(
+        server_url="http://testserver",
+        state_dir=tmp_path / "sync",
+        http_client=TestClient(app),
+    )
+    creds = sync.enroll(code=code, fingerprint="fp-unblock-1", hostname="WIN11-UNBLOCK")
+
+    # 1. Phu huynh chan facebook.com va charmap.exe (v2).
+    put = parent.put(
+        f"/children/{child_id}/policy",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "age_group": "6-11",
+            "set_by": "Mẹ",
+            "daily_quota_min": {"weekday": 90, "weekend": 120},
+            "schedule": default_schedule_6_11(),
+            "warnings_min": [10, 5, 1],
+            "grace_sec": 60,
+            "app_rules": {
+                "mode": "blocklist",
+                "items": [{"name": "charmap.exe", "sha256": "a" * 64, "reason": "Tạm chặn thử"}],
+            },
+            "domain_rules": {
+                "blocked": ["facebook.com", "tiktok.com"],
+                "allowed": [],
+                "blocked_categories": ["social"],
+            },
+            "safesearch": True,
+            "exempt": ["111.gov.vn", "school.example.edu.vn"],
+            "offline": {"mode": "fail_open_limited", "after_days": 3},
+        },
+    )
+    assert put.status_code == 200
+
+    core = OGKAgentCore(
+        AgentConfig(
+            device_id=creds.device_id,
+            data_dir=tmp_path / "agent",
+            enable_ipc=False,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        sync_client=sync,
+    )
+    core.sync_once()
+    assert core.dns_engine.evaluate_domain("facebook.com").action == "block"
+    assert core.dns_engine.evaluate_domain("tiktok.com").action == "block"
+    assert core.appctl.evaluate_process("charmap.exe")[0] is True
+
+    # 2. Tre gui yeu cau xin mo chan facebook.com -> phu huynh bam Dong y!
+    req_dom = sync.submit_request("unblock", "facebook.com", "Em cần lấy tài liệu nhóm lớp")
+    resp_dom = parent.post(
+        f"/requests/{req_dom['request_id']}/respond",
+        json={"decision": "approved", "reply": "Mẹ mở Facebook cho con nhé"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert resp_dom.status_code == 200
+
+    # Agent nhan sync_policy + dong bo -> facebook.com DUOC MO CHAN, tiktok.com van bi chan!
+    core.handle_command({"id": "sync_test_1", "cmd": "sync_policy"})
+    core.sync_once()
+    assert core.policy_version == 3
+    assert core.dns_engine.evaluate_domain("facebook.com").action == "allow"
+    assert core.dns_engine.evaluate_domain("www.facebook.com").action == "allow"
+    assert core.dns_engine.evaluate_domain("tiktok.com").action == "block"
+
+    # 3. Tre gui yeu cau xin mo chan charmap.exe -> phu huynh bam Dong y -> app duoc mo chan!
+    req_app = sync.submit_request("unblock", "charmap.exe", "Em cần gõ ký tự đặc biệt")
+    resp_app = parent.post(
+        f"/requests/{req_app['request_id']}/respond",
+        json={"decision": "approved", "reply": "OK con"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert resp_app.status_code == 200
+    core.sync_once()
+    assert core.policy_version == 4
+    assert core.appctl.evaluate_process("charmap.exe")[0] is False

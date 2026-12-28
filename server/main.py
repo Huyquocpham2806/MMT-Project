@@ -51,10 +51,14 @@ def create_app(
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Content-Security-Policy", _DEFAULT_CSP)
-        # Prevent caching of sensitive API JSON responses in browsers or intermediaries.
+        # Prevent caching of sensitive API JSON and dashboard UI assets so updates load immediately.
         content_type = response.headers.get("content-type", "")
-        if "application/json" in content_type or request.url.path.startswith(
-            ("/auth", "/children", "/devices", "/child-view", "/policy", "/ping")
+        if (
+            "application/json" in content_type
+            or any(t in content_type for t in ("text/html", "javascript", "text/css"))
+            or request.url.path.startswith(
+                ("/auth", "/children", "/devices", "/child-view", "/policy", "/ping")
+            )
         ):
             response.headers.setdefault("Cache-Control", "no-store")
         return response

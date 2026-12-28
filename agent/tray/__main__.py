@@ -102,6 +102,8 @@ def _show_styled_popup(
     *,
     tone: str = "ok",
     font_family: str = "Segoe UI",
+    action_label: str | None = None,
+    on_action: Callable[[], None] | None = None,
 ) -> None:
     """Open a clean, nonmodal child-friendly dialog matching OGK's palette."""
     import tkinter as tk
@@ -137,22 +139,47 @@ def _show_styled_popup(
         anchor="w",
     ).pack(fill="x", pady=(0, 14))
 
+    btn_bar = tk.Frame(content, bg=_THEME["bg"])
+    btn_bar.pack(fill="x")
+    if action_label and on_action is not None:
+
+        def _trigger_action() -> None:
+            popup.destroy()
+            on_action()
+
+        act_btn = tk.Button(
+            btn_bar,
+            text=action_label,
+            command=_trigger_action,
+            bg=_THEME["primary"],
+            fg="#fffefb",
+            activebackground=_THEME["primary_hover"],
+            activeforeground="#fffefb",
+            font=(font_family, 10, "bold"),
+            relief="flat",
+            bd=0,
+            padx=16,
+            pady=8,
+            cursor="hand2",
+        )
+        act_btn.pack(side="left")
+
     btn = tk.Button(
-        content,
+        btn_bar,
         text="Đã hiểu",
         command=popup.destroy,
-        bg=_THEME["primary"],
-        fg="#fffefb",
-        activebackground=_THEME["primary_hover"],
-        activeforeground="#fffefb",
+        bg=_THEME["soft"] if action_label else _THEME["primary"],
+        fg=_THEME["ink"] if action_label else "#fffefb",
+        activebackground=_THEME["soft_hover"] if action_label else _THEME["primary_hover"],
+        activeforeground=_THEME["ink"] if action_label else "#fffefb",
         font=(font_family, 10, "bold"),
         relief="flat",
         bd=0,
-        padx=20,
+        padx=18,
         pady=8,
         cursor="hand2",
     )
-    btn.pack(anchor="e")
+    btn.pack(side="right")
 
 
 class _LockOverlay:
@@ -626,7 +653,26 @@ def show_session(icon: TrayIcon) -> None:
     last_block: dict | None = None
     transparency_busy = False
 
-    install_request_ui(root, lambda: last_block, parent_frame=actions_frame)
+    open_request_form = install_request_ui(root, lambda: last_block, parent_frame=actions_frame)
+
+    quick_unblock_btn = tk.Button(
+        notice_card,
+        text="Xin bố mẹ mở chặn mục này",
+        command=lambda: open_request_form(
+            "unblock",
+            str(last_block.get("subject")) if isinstance(last_block, dict) else None,
+        ),
+        bg=_THEME["primary"],
+        fg="#fffefb",
+        activebackground=_THEME["primary_hover"],
+        activeforeground="#fffefb",
+        font=(font_family, 9, "bold"),
+        relief="flat",
+        bd=0,
+        padx=12,
+        pady=6,
+        cursor="hand2",
+    )
 
     def open_transparency() -> None:
         nonlocal transparency_busy
@@ -875,14 +921,22 @@ def show_session(icon: TrayIcon) -> None:
                     "Máy đang tạm khóa" if state_val == "locked" else "Thông báo chặn gần nhất"
                 )
                 set_notice_style(card_tone, card_heading, explanation)
+                subj_val = str(block.get("subject") or "").strip().lower()
+                if state_val != "locked" and subj_val and subj_val != "screen_time":
+                    quick_unblock_btn.pack(anchor="w", pady=(8, 0))
+                else:
+                    quick_unblock_btn.pack_forget()
             else:
                 set_notice_style(
                     "ok",
                     "Ứng dụng luôn minh bạch với em",
                     "Biểu tượng OGK luôn hiện. Em và bố mẹ xem cùng một báo cáo và nhật ký đổi luật.",
                 )
+                quick_unblock_btn.pack_forget()
 
             if block and block != last_block and not lock_overlay.is_active:
+                subj_for_req = str(block.get("subject") or "").strip().lower()
+                can_ask_unblock = bool(subj_for_req and subj_for_req != "screen_time")
                 _show_styled_popup(
                     root,
                     "OGK · Vì sao bị chặn?",
@@ -890,6 +944,12 @@ def show_session(icon: TrayIcon) -> None:
                     explanation,
                     tone="danger" if state_val == "locked" else "warn",
                     font_family=font_family,
+                    action_label="Xin bố mẹ mở chặn mục này" if can_ask_unblock else None,
+                    on_action=(
+                        (lambda s=subj_for_req: open_request_form("unblock", s))
+                        if can_ask_unblock
+                        else None
+                    ),
                 )
                 LOGGER.info("[L3][agent] Block explanation displayed")
             last_block = block

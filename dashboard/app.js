@@ -495,21 +495,61 @@ if (ui["quick-unlock"]) {
 if (ui["quick-add-time"]) {
   ui["quick-add-time"].addEventListener("click", () => sendQuickCommand("add_time"));
 }
+async function copyCommandText(text) {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback on plain HTTP or denied permission.
+    }
+  }
+  if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.body) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-9999px";
+    area.style.left = "-9999px";
+    document.body.append(area);
+    area.focus();
+    area.select();
+    area.setSelectionRange(0, text.length);
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      area.remove();
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
 if (typeof document.querySelectorAll === "function") {
   for (const btn of document.querySelectorAll(".copy-cmd-btn")) {
     btn.addEventListener("click", async () => {
       const targetId = btn.getAttribute("data-copy-target");
-      const text = targetId ? document.getElementById(targetId)?.textContent || "" : "";
+      const targetEl = targetId ? document.getElementById(targetId) : null;
+      const text = targetEl?.textContent || "";
       if (!text) return;
-      try {
-        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
-          const old = btn.textContent;
-          btn.textContent = "Đã chép!";
-          setTimeout(() => { btn.textContent = old; }, 1500);
+      const copied = await copyCommandText(text);
+      if (copied) {
+        const old = btn.textContent;
+        btn.textContent = "Đã chép!";
+        setTimeout(() => { btn.textContent = old; }, 1500);
+        report("Đã sao chép lệnh vào clipboard.");
+      } else {
+        if (targetEl && typeof window !== "undefined" && window.getSelection && document.createRange) {
+          const range = document.createRange();
+          range.selectNodeContents(targetEl);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
         }
-      } catch {
-        report("Hãy bôi đen và nhấn Ctrl+C để sao chép lệnh.");
+        report("Đã bôi đen sẵn lệnh — bạn nhấn Ctrl+C để sao chép.");
       }
     });
   }

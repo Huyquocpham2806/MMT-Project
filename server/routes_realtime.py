@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import time
 from collections import Counter
@@ -26,6 +27,7 @@ from common.schemas import (
     EventBatchRequest,
     ParentCommandRequest,
     ParentRequestRespond,
+    build_default_policy,
 )
 from server.config import Settings
 from server.deps import (
@@ -37,7 +39,15 @@ from server.deps import (
     require_parent_read,
     require_parent_write,
 )
-from server.models import ChildRequest, CommandRecord, Device, EventRecord, Parent, utc_now
+from server.models import (
+    ChildRequest,
+    CommandRecord,
+    Device,
+    EventRecord,
+    Parent,
+    PolicyRecord,
+    utc_now,
+)
 from server.security import IpRateLimiter, decode_jwt, get_owned_child
 
 router = APIRouter()
@@ -188,9 +198,7 @@ def _aggregate_reports(db: Session, child_id: str, days: int) -> dict:
             {"subject": name, "minutes": round(sec / 60, 1)}
             for name, sec in app_sec.most_common(10)
         ],
-        "top_domains": [
-            {"subject": dom, "count": cnt} for dom, cnt in domain_hits.most_common(10)
-        ],
+        "top_domains": [{"subject": dom, "count": cnt} for dom, cnt in domain_hits.most_common(10)],
         "blocked_count": blocked_count,
     }
 
@@ -382,6 +390,7 @@ async def respond_to_request(
 
     ws_payload = None
     cmd_row = None
+    unblocked_version: int | None = None
     if body.decision == "approved" and row.kind == "more_time":
         minutes = body.minutes or 15
         cmd_id = f"cmd_{secrets.token_hex(6)}"
@@ -393,6 +402,70 @@ async def respond_to_request(
         )
         db.add(cmd_row)
         ws_payload = {"id": cmd_id, "cmd": "add_time", "minutes": minutes}
+    elif body.decision == "approved" and row.kind == "unblock":
+        # Tu dong cap nhat Policy (tang policy_version + ky HMAC khi Agent tai) de mo chan that.
+        current = (
+            db.query(PolicyRecord)
+            .filter(PolicyRecord.child_id == row.child_id)
+            .order_by(PolicyRecord.version.desc())
+            .first()
+        )
+        next_version = (current.version if current else 0) + 1
+        if current is not None:
+            policy_dict = json.loads(current.policy_json)
+            base_policy_id = str(policy_dict.get("policy_id") or current.id).split(":v")[0]
+        else:
+            base_policy_id = f"pol_{secrets.token_hex(6)}"
+            policy_dict = build_default_policy(
+                policy_id=base_policy_id, child_id=row.child_id, set_by=user.display_name
+            )
+
+        subj = row.subject.strip().lower().rstrip(".")
+        if subj.endswith(".exe"):
+            app_rules = policy_dict.setdefault("app_rules", {"mode": "blocklist", "items": []})
+            items = list(app_rules.get("items") or [])
+            if app_rules.get("mode", "blocklist") == "blocklist":
+                app_rules["items"] = [
+                    it for it in items if str(it.get("name", "")).strip().lower() != subj
+                ]
+            elif not any(str(it.get("name", "")).strip().lower() == subj for it in items):
+                items.append({"name": subj, "sha256": "", "reason": "Phụ huynh đã duyệt mở chặn"})
+                app_rules["items"] = items
+        elif subj:
+            dom_rules = policy_dict.setdefault(
+                "domain_rules", {"blocked": [], "allowed": [], "blocked_categories": []}
+            )
+            blocked_list = [
+                str(d).strip().lower().rstrip(".") for d in (dom_rules.get("blocked") or [])
+            ]
+            allowed_list = [
+                str(d).strip().lower().rstrip(".") for d in (dom_rules.get("allowed") or [])
+            ]
+            dom_rules["blocked"] = [
+                d for d in blocked_list if d != subj and not d.endswith(f".{subj}")
+            ]
+            if subj not in allowed_list:
+                allowed_list.append(subj)
+            dom_rules["allowed"] = allowed_list
+
+        policy_dict["policy_id"] = base_policy_id
+        policy_dict["policy_version"] = next_version
+        policy_dict["child_id"] = row.child_id
+        policy_dict["set_by"] = user.display_name
+        policy_dict["set_at"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        db.add(
+            PolicyRecord(
+                id=f"{base_policy_id}:v{next_version}",
+                child_id=row.child_id,
+                version=next_version,
+                policy_json=json.dumps(policy_dict, ensure_ascii=False),
+                hmac="",
+                set_by=user.display_name,
+            )
+        )
+        unblocked_version = next_version
+        ws_payload = {"id": f"sync_{next_version}_{secrets.token_hex(4)}", "cmd": "sync_policy"}
 
     client_ip = request.client.host if request.client else ""
     record_audit(
@@ -401,13 +474,18 @@ async def respond_to_request(
         who=user.display_name,
         action=f"request_{body.decision}",
         ip=client_ip,
-        new_val=f"{row.kind}:{row.subject} ({row.reply})",
+        old_val=f"v{unblocked_version - 1}" if unblocked_version else "",
+        new_val=(
+            f"unblocked {row.subject} -> policy v{unblocked_version} ({row.reply})"
+            if unblocked_version
+            else f"{row.kind}:{row.subject} ({row.reply})"
+        ),
     )
     db.commit()
 
-    if ws_payload and cmd_row is not None:
+    if ws_payload:
         sent = await ws_manager.push_to_child(row.child_id, ws_payload)
-        if sent > 0:
+        if sent > 0 and cmd_row is not None:
             cmd_row.delivered = True
             db.commit()
 
@@ -446,11 +524,7 @@ async def agent_websocket(websocket: WebSocket) -> None:
             return
 
         device_id = payload.get("sub")
-        device = (
-            db.query(Device)
-            .filter(Device.id == device_id, Device.revoked.is_(False))
-            .first()
-        )
+        device = db.query(Device).filter(Device.id == device_id, Device.revoked.is_(False)).first()
         if device is None:
             await websocket.close(code=4403)
             return

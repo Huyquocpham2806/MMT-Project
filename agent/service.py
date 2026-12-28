@@ -28,8 +28,10 @@ import hmac
 import json
 import logging
 import math
+import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -1004,6 +1006,12 @@ class OGKAgentCore:
                 self._processed_command_set.add(cmd_id)
 
         cmd = str(command.get("cmd") or "").strip().lower()
+        if cmd == "sync_policy":
+            self._sync_now_event.set()
+            LOGGER.info(
+                "[L2][agent ] Received sync_policy push; triggering immediate policy refresh"
+            )
+            return []
         if cmd == "purge":
             with self._lock:
                 self.store.purge_all()
@@ -1796,9 +1804,30 @@ def main(argv: list[str] | None = None) -> int:
             ca_cert_path=parsed.ca_cert,
             pinned_cert_sha256=pinned_sha256,
         )
+        local_token = load_or_create_local_token(data_dir)
+
+        def _launch_dev_tray() -> bool:
+            """Tu khoi chay giao dien Tray UI trong cung phien desktop o che do --dev."""
+            if sys.platform != "win32":
+                return False
+            try:
+                env = os.environ.copy()
+                env["OGK_LOCAL_TOKEN"] = local_token
+                subprocess.Popen(
+                    [sys.executable, "-m", "agent.tray"],
+                    env=env,
+                    close_fds=True,
+                )
+                LOGGER.info("[L0][agent ] Auto-launched Tray UI in dev session")
+                return True
+            except OSError as exc:
+                LOGGER.warning("[L0][agent ] Could not auto-launch Tray UI: %s", exc)
+                return False
+
         core = OGKAgentCore(
             AgentConfig(
                 data_dir=data_dir,
+                local_token=local_token,
                 ipc_port=parsed.ipc_port,
                 enable_dns_proxy=not parsed.no_dns_proxy,
                 dns_listen_port=parsed.dns_port,
@@ -1807,11 +1836,15 @@ def main(argv: list[str] | None = None) -> int:
                 dns_watchdog_interval_sec=5.0 if parsed.manage_system_dns else 15.0,
                 heartbeat_interval_sec=max(5.0, float(parsed.heartbeat_interval)),
                 lock_mode=parsed.lock_mode,
+                tray_grace_sec=60.0,
                 enforce_tray_presence=not parsed.no_tray_check,
             ),
             sync_client=sync_client,
+            launch_tray_fn=_launch_dev_tray if not parsed.no_tray_check else None,
         )
         core.start()
+        if not parsed.no_tray_check and sys.platform == "win32" and not is_tray_process_running():
+            _launch_dev_tray()
         try:
             while not core.wait_until_stopped(timeout=0.5):
                 pass

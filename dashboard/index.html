@@ -4,10 +4,10 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>OGK · Đồng hành cùng gia đình</title>
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=20261228c">
     <script src="vendor/chart.umd.min.js" defer></script>
-    <script src="ping.js" defer></script>
-    <script src="app.js" defer></script>
+    <script src="ping.js?v=20261228c" defer></script>
+    <script src="app.js?v=20261228c" defer></script>
   </head>
   <body class="family-page">
     <a class="skip-link" href="#main-content">Đến nội dung chính</a>
@@ -162,7 +162,7 @@
             <p>Mã ghép đôi</p>
             <strong id="pair-code" class="pair-code"></strong>
             <p id="pair-countdown" role="timer"></p>
-            <div id="pair-commands" class="pair-commands" hidden>
+            <div id="pair-commands" class="pair-commands">
               <p class="pair-cmd-heading">Lệnh chạy nhanh trên máy Windows của trẻ (copy dán vào PowerShell):</p>
               <div class="pair-cmd-item">
                 <div class="pair-cmd-top">
@@ -173,14 +173,14 @@
               </div>
               <div class="pair-cmd-item">
                 <div class="pair-cmd-top">
-                  <span>2. Chạy lõi Agent (PowerShell quyền Administrator)</span>
+                  <span>2. Chạy Agent + tự mở giao diện trẻ (PowerShell quyền Administrator)</span>
                   <button type="button" class="secondary copy-cmd-btn" data-copy-target="pair-cmd-agent">Sao chép</button>
                 </div>
                 <pre id="pair-cmd-agent" class="cmd-block"></pre>
               </div>
               <div class="pair-cmd-item">
                 <div class="pair-cmd-top">
-                  <span>3. Mở giao diện máy trẻ (PowerShell thứ 2)</span>
+                  <span>3. (Tùy chọn) Mở lại giao diện trẻ thủ công nếu đã đóng</span>
                   <button type="button" class="secondary copy-cmd-btn" data-copy-target="pair-cmd-tray">Sao chép</button>
                 </div>
                 <pre id="pair-cmd-tray" class="cmd-block"></pre>

@@ -2,8 +2,8 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css">
-  <script type="module" src="policy.mjs"></script>
+  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css?v=20261228c">
+  <script type="module" src="policy.mjs?v=20261228c"></script>
 </head>
 <body class="policy-page">
 <a class="skip-link" href="#main-content">Đến nội dung chính</a>
@@ -24,7 +24,11 @@
   <p id="status" class="status" role="status" aria-live="polite"></p>
   <section class="panel policy-editor">
     <div class="profile-picker"><label for="child">Đang đặt luật cho</label><select id="child" disabled></select></div>
-    <p id="draft-note" class="notice">Đây là bản nháp mới, chưa phải luật hiện tại. Kiểm tra đầy đủ trước khi lưu thay thế các mục đang chỉnh.</p>
+    <p id="draft-note" class="notice">Đang tải luật hiện tại của trẻ…</p>
+    <div id="active-blocks-box" class="active-blocks-box" hidden>
+      <h3>Đang bị chặn — bấm để mở lại ngay cho trẻ</h3>
+      <div id="active-blocks" class="active-blocks-list"></div>
+    </div>
     <form id="policy-form">
       <section class="policy-section"><h2>Hạn mức mỗi ngày</h2><p>Chọn thời lượng phù hợp với nhịp sinh hoạt của con.</p>
       <div class="quota-grid">

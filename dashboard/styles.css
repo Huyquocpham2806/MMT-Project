@@ -168,6 +168,11 @@ button.danger-soft:not(:disabled):hover { background: #efddcb; }
 .profile-picker { max-width: 360px; }
 .profile-picker label { margin-block-end: 8px; }
 .notice { padding: 14px 16px; margin-block: 20px 28px; border: 1px solid #e1cda0; border-radius: 8px; background: #fff5df; color: #6c5023; font-size: 14px; }
+.active-blocks-box { padding: 16px 18px; margin-block: 0 24px; border: 1px solid #e6c6be; border-radius: 10px; background: #fdf5f3; }
+.active-blocks-box h3 { margin: 0 0 12px; font-size: 15px; color: #8c2f24; }
+.active-blocks-list { display: flex; flex-wrap: wrap; gap: 10px; }
+.block-chip { display: inline-flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; border: 1px solid #e2b8ae; border-radius: 999px; background: var(--surface); font-size: 14px; font-weight: 600; color: var(--ink); }
+.unblock-chip-btn { min-height: 30px; padding: 4px 12px; font-size: 12px; border-radius: 999px; }
 #policy-form { gap: 32px; }
 .policy-section { display: grid; gap: 16px; padding-block-start: 28px; border-block-start: 1px solid var(--line); }
 .policy-section:first-child { padding-block-start: 0; border: 0; }

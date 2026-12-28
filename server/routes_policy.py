@@ -22,6 +22,7 @@ from server.deps import (
     require_parent_write,
 )
 from server.models import AuditLog, Device, Parent, PolicyRecord, utc_now
+from server.routes_realtime import ws_manager
 from server.security import decrypt_secret, ensure_utc, get_owned_child
 
 router = APIRouter()
@@ -39,7 +40,7 @@ def _latest_policy_record(db: Session, child_id: str) -> PolicyRecord | None:
 
 
 @router.put("/children/{child_id}/policy")
-def update_policy(
+async def update_policy(
     child_id: str,
     body: PolicyUpdateInput,
     request: Request,
@@ -94,6 +95,10 @@ def update_policy(
         new_val=new_summary,
     )
     db.commit()
+    await ws_manager.push_to_child(
+        child.id,
+        {"id": f"sync_{next_version}_{secrets.token_hex(4)}", "cmd": "sync_policy"},
+    )
     log_flow(_logger, 2, "server", f"Policy {child.id} updated to v{next_version} by {user.id}")
     return policy_dict
 

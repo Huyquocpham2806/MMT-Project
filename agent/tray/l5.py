@@ -124,14 +124,14 @@ def install_request_ui(
     last_block: Callable[[], dict | None],
     *,
     parent_frame: Misc | None = None,
-) -> None:
+) -> Callable[[str, str | None], None]:
     """All Tk changes stay on its UI thread; HTTP runs on a daemon worker."""
     import tkinter as tk
 
     font_family = "Segoe UI" if os.name == "nt" else "DejaVu Sans"
     container = parent_frame if parent_frame is not None else root
 
-    def open_form(kind: str) -> None:
+    def open_form(kind: str, preset_subject: str | None = None) -> None:
         is_more_time = kind == "more_time"
         popup = tk.Toplevel(root)
         popup.title(
@@ -188,10 +188,15 @@ def install_request_ui(
             ).pack(fill="x", pady=(0, 6))
             subject.pack(fill="x", ipady=6, pady=(0, 12))
             block = last_block()
-            if isinstance(block, dict) and isinstance(block.get("subject"), str):
+            candidate_subject = (
+                preset_subject
+                if isinstance(preset_subject, str) and preset_subject.strip()
+                else (block.get("subject") if isinstance(block, dict) else None)
+            )
+            if isinstance(candidate_subject, str):
                 # Pre-fill only a valid minimal subject; never copy a full URL.
                 try:
-                    clean = request_payload("unblock", block["subject"], "Kiểm tra")
+                    clean = request_payload("unblock", candidate_subject, "Kiểm tra")
                     subject.insert(0, clean["subject"])
                 except ValueError:
                     pass
@@ -216,6 +221,7 @@ def install_request_ui(
             if is_more_time
             else (
                 "Trang này phục vụ học tập của em",
+                "Em xin phép bố mẹ mở chặn trang này một lát ạ",
                 "Em cần ứng dụng này để làm bài tập",
             )
         )
@@ -394,3 +400,4 @@ def install_request_ui(
     )
     unblock_btn.pack(fill="x", pady=(0, 8))
     _bind_hover(unblock_btn, _THEME["soft"], _THEME["soft_hover"])
+    return open_form

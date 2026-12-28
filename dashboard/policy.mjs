@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const childView = new URLSearchParams(location.search).get('view') === 'child';
 const days = ['Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy', 'Chủ nhật'];
 let schedule = Array.from({ length: 7 }, () => Array(48).fill(1));
-let generation = 0, drawing = null;
+let generation = 0, drawing = null, loadedPolicy = null;
 const say = message => { $('status').textContent = message; console.info(`[L2][web] ${message}`); };
 
 // Security (F-13): in childView, use a strict GET-only /child-view/ client with credentials:'omit'
@@ -95,11 +95,137 @@ async function loadAudit() {
     $('audit').textContent = `Không tải được nhật ký: ${error.message}`;
   }
 }
+function applyLoadedPolicyToForm(pol) {
+  loadedPolicy = pol;
+  const form = $('policy-form');
+  if (!pol || typeof pol !== 'object' || typeof form?.querySelector !== 'function') return;
+
+  const setVal = (name, val) => {
+    const field = form.querySelector(`[name="${name}"]`);
+    if (field) field.value = val ?? '';
+  };
+  setVal('set_by', pol.set_by || '');
+  setVal('weekday', String(pol.daily_quota_min?.weekday ?? 90));
+  setVal('weekend', String(pol.daily_quota_min?.weekend ?? 120));
+
+  if (Array.isArray(pol.schedule) && pol.schedule.length === 7 && pol.schedule.every(r => Array.isArray(r) && r.length === 48)) {
+    schedule = pol.schedule.map(row => row.map(v => (v ? 1 : 0)));
+    renderSchedule();
+  }
+
+  const appLines = (pol.app_rules?.items || [])
+    .filter(item => item && item.name)
+    .map(item => `${item.name} | ${item.sha256 || '0'.repeat(64)} | ${item.reason || 'Ứng dụng bị chặn'}`);
+  setVal('apps', appLines.join('\n'));
+  setVal('blocked', (pol.domain_rules?.blocked || []).join('\n'));
+  setVal('allowed', (pol.domain_rules?.allowed || []).join('\n'));
+  setVal('exempt', (pol.exempt?.length ? pol.exempt : ['school.example.edu.vn', '111.gov.vn']).join('\n'));
+
+  const blockedCats = new Set(pol.domain_rules?.blocked_categories || []);
+  if (typeof form.querySelectorAll === 'function') {
+    for (const cb of form.querySelectorAll('input[name="category"]')) {
+      cb.checked = blockedCats.has(cb.value);
+    }
+  }
+  const safeCb = form.querySelector('input[name="safesearch"]');
+  if (safeCb) safeCb.checked = pol.safesearch !== false;
+
+  if ($('draft-note')) {
+    $('draft-note').textContent = `Đang hiển thị luật hiện tại v${pol.policy_version ?? 1} (đặt bởi ${pol.set_by || 'Phụ huynh'}). Chỉnh xong bấm Lưu luật hoặc bấm Mở chặn nhanh bên dưới.`;
+  }
+  renderActiveBlocks(pol);
+}
+
+function renderActiveBlocks(pol) {
+  const box = $('active-blocks-box');
+  const list = $('active-blocks');
+  if (!box || !list) return;
+  list.replaceChildren();
+  const blockedDomains = Array.isArray(pol?.domain_rules?.blocked) ? pol.domain_rules.blocked : [];
+  const blockedApps = Array.isArray(pol?.app_rules?.items) ? pol.app_rules.items : [];
+  if (!blockedDomains.length && !blockedApps.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+
+  const makeChip = (kind, label, onUnblock) => {
+    const chip = document.createElement('div');
+    chip.className = 'block-chip';
+    const text = document.createElement('span');
+    text.textContent = `${kind === 'domain' ? 'Web' : 'App'}: ${label}`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'secondary unblock-chip-btn';
+    btn.textContent = 'Mở chặn';
+    btn.addEventListener('click', () => onUnblock(btn));
+    chip.append(text, btn);
+    list.append(chip);
+  };
+
+  for (const dom of blockedDomains) {
+    makeChip('domain', dom, async (btn) => {
+      btn.disabled = true;
+      await quickUnblockItem({ kind: 'domain', target: dom });
+    });
+  }
+  for (const app of blockedApps) {
+    if (!app?.name) continue;
+    makeChip('app', app.name, async (btn) => {
+      btn.disabled = true;
+      await quickUnblockItem({ kind: 'app', target: app.name });
+    });
+  }
+}
+
+async function quickUnblockItem({ kind, target }) {
+  if (childView || !loadedPolicy || !$('child').value) return;
+  const childId = $('child').value;
+  const next = JSON.parse(JSON.stringify(loadedPolicy));
+  delete next.hmac;
+  delete next.policy_version;
+  delete next.policy_id;
+  delete next.set_at;
+
+  if (kind === 'domain') {
+    const norm = String(target).trim().toLowerCase();
+    next.domain_rules = next.domain_rules || { blocked: [], allowed: [], blocked_categories: [] };
+    next.domain_rules.blocked = (next.domain_rules.blocked || []).filter(d => String(d).toLowerCase() !== norm);
+    const allowed = new Set((next.domain_rules.allowed || []).map(d => String(d).toLowerCase()));
+    allowed.add(norm);
+    next.domain_rules.allowed = [...allowed];
+  } else {
+    const norm = String(target).trim().toLowerCase();
+    next.app_rules = next.app_rules || { mode: 'blocklist', items: [] };
+    next.app_rules.items = (next.app_rules.items || []).filter(it => String(it?.name || '').toLowerCase() !== norm);
+  }
+  try {
+    const updated = await activeApi(`/children/${encodeURIComponent(childId)}/policy`, 'PUT', next);
+    if (updated && typeof updated === 'object') applyLoadedPolicyToForm(updated);
+    say(`Đã mở chặn "${target}" và đẩy luật mới tới máy trẻ.`);
+    await loadAudit();
+  } catch (error) {
+    say(`Chưa mở chặn được "${target}": ${error.message}`);
+  }
+}
+
+async function loadCurrentPolicy() {
+  if (childView || !$('child').value) return;
+  const id = $('child').value, version = generation;
+  try {
+    const pol = await activeApi(`/children/${encodeURIComponent(id)}/policy`);
+    if (generation !== version || !pol || typeof pol !== 'object') return;
+    applyLoadedPolicyToForm(pol);
+  } catch {
+    // Keep default form draft if child has no saved policy yet.
+  }
+}
+
 $('audit-refresh').addEventListener('click', loadAudit);
 $('child').addEventListener('change', () => {
   if (childView) return;
   generation++; $('policy-form').reset(); schedule = Array.from({ length: 7 }, () => Array(48).fill(1));
-  renderSchedule(); loadAudit();
+  renderSchedule(); loadCurrentPolicy(); loadAudit();
 });
 $('policy-form').addEventListener('submit', async e => {
   e.preventDefault();
@@ -110,8 +236,12 @@ $('policy-form').addEventListener('submit', async e => {
     const data = new FormData(e.currentTarget), values = Object.fromEntries(data);
     values.child_id = $('child').value; values.categories = data.getAll('category'); values.safesearch = data.has('safesearch');
     const payload = buildPolicy(values, schedule);
-    await activeApi(`/children/${encodeURIComponent(values.child_id)}/policy`, 'PUT', payload);
-    if (version === generation) { say('Máy chủ đã nhận luật. Thiết bị sẽ đồng bộ ở nhịp tim kế tiếp.'); await loadAudit(); }
+    const saved = await activeApi(`/children/${encodeURIComponent(values.child_id)}/policy`, 'PUT', payload);
+    if (version === generation) {
+      if (saved && typeof saved === 'object') applyLoadedPolicyToForm(saved);
+      say('Máy chủ đã nhận luật và đẩy ngay xuống thiết bị trẻ.');
+      await loadAudit();
+    }
   } catch (error) { say(`Chưa lưu được luật: ${error.message}`); }
   finally { $('save').disabled = false; $('child').disabled = false; }
 });
@@ -166,6 +296,8 @@ async function start() {
     }
     $('child').disabled = false; $('save').disabled = false;
   }
-  $('audit-refresh').disabled = false; await loadAudit();
+  $('audit-refresh').disabled = false;
+  await loadCurrentPolicy();
+  await loadAudit();
 }
 start().catch(error => say(error.message));
