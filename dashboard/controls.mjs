@@ -149,7 +149,9 @@ export function mountControls({ document, api = requestJson, search = '',
       const grantedMin = Number.isInteger(minutes) ? minutes : 15;
       say(
         row.kind === 'more_time' && approved
-          ? `Đã đồng ý cấp thêm +${grantedMin} phút và đẩy lệnh tới máy trẻ.`
+          ? (grantedMin === 0
+            ? 'Đã đồng ý mở khóa (giữ nguyên giờ còn lại, không cộng thêm) và đẩy lệnh tới máy trẻ.'
+            : `Đã đồng ý cấp thêm +${grantedMin} phút và đẩy lệnh tới máy trẻ.`)
           : 'Server đã nhận phản hồi. Chưa xác nhận thay đổi trên máy trẻ.',
       );
       await loadRequests();
@@ -204,10 +206,17 @@ export function mountControls({ document, api = requestJson, search = '',
           minLabel.textContent = 'Số phút cấp thêm cho con';
           minutesSelect = document.createElement('select');
           minutesSelect.setAttribute('aria-label', 'Số phút cấp thêm');
-          for (const mins of [5, 10, 15, 30, 60]) {
+          for (const [mins, labelTxt] of [
+            [0, 'Chỉ mở khóa (không cộng thêm)'],
+            [5, '+5 phút'],
+            [10, '+10 phút'],
+            [15, '+15 phút'],
+            [30, '+30 phút'],
+            [60, '+60 phút'],
+          ]) {
             const opt = document.createElement('option');
             opt.value = String(mins);
-            opt.textContent = `+${mins} phút`;
+            opt.textContent = labelTxt;
             minutesSelect.append(opt);
           }
           minutesSelect.value = '15';
@@ -227,7 +236,9 @@ export function mountControls({ document, api = requestJson, search = '',
         }
         if (minutesSelect && approveBtn) {
           minutesSelect.addEventListener('change', () => {
-            approveBtn.textContent = `Đồng ý (+${minutesSelect.value} phút)`;
+            approveBtn.textContent = minutesSelect.value === '0'
+              ? 'Đồng ý (chỉ mở khóa)'
+              : `Đồng ý (+${minutesSelect.value} phút)`;
           });
         }
         article.append(title, note, form); $('requests').append(article);

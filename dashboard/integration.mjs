@@ -142,8 +142,8 @@ export function encodeResponse({ approved, note = '', minutes = 15 } = {}) {
   }
   const reply = note.trim();
   if (approved) {
-    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 180) {
-      throw new Error('Số phút cộng thêm phải từ 1 đến 180.');
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > 180) {
+      throw new Error('Số phút cộng thêm phải từ 0 đến 180.');
     }
     return { decision: 'approved', minutes, reply };
   }

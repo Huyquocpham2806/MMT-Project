@@ -392,16 +392,27 @@ async def respond_to_request(
     cmd_row = None
     unblocked_version: int | None = None
     if body.decision == "approved" and row.kind == "more_time":
-        minutes = body.minutes or 15
         cmd_id = f"cmd_{secrets.token_hex(6)}"
-        cmd_row = CommandRecord(
-            id=cmd_id,
-            child_id=row.child_id,
-            cmd="add_time",
-            minutes=minutes,
-        )
-        db.add(cmd_row)
-        ws_payload = {"id": cmd_id, "cmd": "add_time", "minutes": minutes}
+        if body.minutes == 0:
+            # Chi mo khoa (giu nguyen phan gio con lai cua tre, khong cong them phut).
+            cmd_row = CommandRecord(
+                id=cmd_id,
+                child_id=row.child_id,
+                cmd="unlock",
+                minutes=None,
+            )
+            db.add(cmd_row)
+            ws_payload = {"id": cmd_id, "cmd": "unlock"}
+        else:
+            minutes = 15 if body.minutes is None else body.minutes
+            cmd_row = CommandRecord(
+                id=cmd_id,
+                child_id=row.child_id,
+                cmd="add_time",
+                minutes=minutes,
+            )
+            db.add(cmd_row)
+            ws_payload = {"id": cmd_id, "cmd": "add_time", "minutes": minutes}
     elif body.decision == "approved" and row.kind == "unblock":
         # Tu dong cap nhat Policy (tang policy_version + ky HMAC khi Agent tai) de mo chan that.
         current = (

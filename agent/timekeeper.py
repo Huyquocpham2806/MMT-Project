@@ -633,8 +633,16 @@ class Timekeeper:
             if unlock_min <= 0:
                 raise ValueError("minutes cho lenh unlock phai > 0")
             self._manual_lock = False
-            # Gioi han thoi han unlock (mac dinh 30 phut) de khong vo hieu hoa luat ca ngay.
-            self._unlock_override_until_mono = mono + unlock_min * 60.0
+            # Chi cap cua so tam unlock (mac dinh 30 phut) khi tre da het han muc ngay
+            # hoac ngoai khung gio lich 7x48. Neu tre van con gio hop le (vd 15 phut) va
+            # trong gio hoc/choi, chi go khoa thu cong de giu nguyen dung 15 phut con lai.
+            local_now = self._trusted_local_now(mono)
+            budget_rem = max(0.0, self._daily_budget_sec(local_now) - self._used_sec_today)
+            needs_override = (budget_rem <= 0.0) or (not self._is_schedule_allowed(local_now))
+            if needs_override:
+                self._unlock_override_until_mono = mono + unlock_min * 60.0
+            else:
+                self._unlock_override_until_mono = None
             self._grace_deadline_mono = None
             self._lock_event_emitted = False
             self._state = "active"
@@ -643,11 +651,17 @@ class Timekeeper:
                 self._last_mono = mono
                 self._last_wall = self._wall_clock_fn().astimezone(UTC)
             events.append(
-                self._make_event("override_granted", "parent_unlock", unlock_min * 60, mono)
+                self._make_event(
+                    "override_granted",
+                    "parent_unlock",
+                    unlock_min * 60 if needs_override else 0,
+                    mono,
+                )
             )
             LOGGER.info(
-                "[L5][agent ] Executed urgent command UNLOCK (%d min) by %s",
-                unlock_min,
+                "[L5][agent ] Executed urgent command UNLOCK (override=%s, %d min) by %s",
+                needs_override,
+                unlock_min if needs_override else 0,
                 actor,
             )
 

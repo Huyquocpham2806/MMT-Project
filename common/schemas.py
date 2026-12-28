@@ -162,9 +162,7 @@ class PolicyUpdateInput(BaseModel):
     app_rules: AppRules = Field(default_factory=AppRules)
     domain_rules: DomainRules = Field(default_factory=DomainRules)
     safesearch: bool = True
-    exempt: list[str] = Field(
-        default_factory=lambda: ["school.example.edu.vn", "111.gov.vn"]
-    )
+    exempt: list[str] = Field(default_factory=lambda: ["school.example.edu.vn", "111.gov.vn"])
     offline: OfflineRule = Field(default_factory=OfflineRule)
 
     @field_validator("schedule")
@@ -263,8 +261,8 @@ class ChildRequestCreate(BaseModel):
 
 
 class ParentRequestRespond(BaseModel):
-    """Parent decision on a child's request."""
+    """Parent decision on a child's request (minutes=0 means unlock-only without adding bonus)."""
 
     decision: Literal["approved", "rejected"]
-    minutes: int | None = Field(default=15, ge=1, le=180)
+    minutes: int | None = Field(default=15, ge=0, le=180)
     reply: str = Field(default="", max_length=500)

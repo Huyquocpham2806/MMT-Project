@@ -505,3 +505,14 @@ def test_add_time_and_unlock_grant_real_remaining_minutes_even_when_used_exceeds
     assert tk.remaining_sec() == 0.0
     clock.advance(1)
     assert tk.tick().state == "grace"
+
+    # 4. Khi tre van con 15 phut trong han muc -> phu huynh bam Khoa ngay roi bam Mo khoa (unlock)
+    # -> PHAI giu dung 15 phut cu (KHONG nhay len 30 phut)!
+    tk.apply_command("add_time", minutes=15, set_by="Bố Huy")
+    assert tk.remaining_sec() == pytest.approx(900.0)
+    tk.apply_command("lock", set_by="Bố Huy")
+    assert tk.remaining_sec() == 0.0
+    clock.advance(30)
+    tk.apply_command("unlock", set_by="Bố Huy")
+    assert tk.remaining_sec() == pytest.approx(900.0)
+    assert tk.get_status()["remaining_min"] == pytest.approx(15.0)

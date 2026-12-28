@@ -153,4 +153,15 @@ test('more_time request shows selectable minutes and sends chosen minutes on app
   await approveBtn.trigger('click');
   const post = calls.find(c => c.path === '/requests/req_time_1/respond' && c.method === 'POST');
   assert.deepEqual(post.body, { decision: 'approved', minutes: 30, reply: '' });
+
+  // Selecting 0 minutes sends unlock-only approval without adding bonus minutes.
+  const form2 = $('requests').children[0].children[2];
+  const minSelect2 = form2.children[1].children[0];
+  const approveBtn2 = form2.children[2];
+  minSelect2.value = '0';
+  await minSelect2.trigger('change');
+  assert.equal(approveBtn2.textContent, 'Đồng ý (chỉ mở khóa)');
+  await approveBtn2.trigger('click');
+  const posts = calls.filter(c => c.path === '/requests/req_time_1/respond' && c.method === 'POST');
+  assert.deepEqual(posts.at(-1).body, { decision: 'approved', minutes: 0, reply: '' });
 });
