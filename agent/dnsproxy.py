@@ -461,9 +461,16 @@ class DNSFilterEngine:
         if not dom_2ld:
             return
         ips: list[str] = []
-        for rr in parsed_reply.rr:
+        for rr in (*parsed_reply.rr, *parsed_reply.ar):
             if rr.rtype in (QTYPE.A, QTYPE.AAAA):
-                raw_ip = str(rr.rdata).strip()
+                candidates = [str(rr.rdata).strip()]
+            elif rr.rtype in (64, 65):  # SVCB / HTTPS RR may embed ipv4hint/ipv6hint
+                candidates = re.findall(r"[0-9a-fA-F:.]+", str(rr.rdata))
+            else:
+                continue
+            for raw_ip in candidates:
+                if "." not in raw_ip and ":" not in raw_ip:
+                    continue
                 try:
                     addr = ipaddress.ip_address(raw_ip)
                 except ValueError:
@@ -513,6 +520,27 @@ class DNSFilterEngine:
                         found.add(ip_str)
                     else:
                         bucket.pop(ip_str, None)
+        return sorted(found)
+
+    def resolve_upstream_ips_best_effort(self, domain: str) -> list[str]:
+        """Tra cuu nhanh A/AAAA tu upstream cho ten mien vua chan neu chua co IP trong RAM."""
+        dom = normalize_domain(domain)
+        if not dom:
+            return []
+        found: set[str] = set()
+        for host in (dom, f"www.{dom}"):
+            for qtype in ("A", "AAAA"):
+                try:
+                    req = DNSRecord.question(host, qtype)
+                    raw_up = self._forward_upstream(req.pack(), req.header.id, expected_qname=host)
+                    parsed = DNSRecord.parse(raw_up)
+                    for rr in parsed.rr:
+                        if rr.rtype in (QTYPE.A, QTYPE.AAAA):
+                            addr = ipaddress.ip_address(str(rr.rdata).strip())
+                            if addr.is_global:
+                                found.add(str(addr))
+                except Exception as exc:  # noqa: BLE001 - best-effort fallback
+                    LOGGER.debug("[L3][agent ] Fallback IP lookup skipped for %s: %s", host, exc)
         return sorted(found)
 
     def evaluate_domain(self, raw_domain: str) -> DNSDecision:

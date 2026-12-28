@@ -472,8 +472,19 @@ def test_upstream_dns_ttl_capped_for_fast_reblock() -> None:
 
 
 def test_reblocking_records_public_ips_and_cuts_active_sockets_safely() -> None:
-    """Khi chan lai mien da mo, lay IP cong khai da phan giai va tao luat cat socket tam thoi (khong chan LAN)."""
-    from agent.platform_win import block_active_ips_temporarily, clear_temp_ip_block
+    """Khi chan lien tiep nhieu mien, cong don IP theo tung mien (khong ghi de) & chuyen DWORD chuan."""
+    import socket
+    import struct
+
+    from agent.platform_win import (
+        _ipv4_dword_to_str,
+        block_active_ips_temporarily,
+        clear_temp_ip_block,
+        unblock_temp_domain_ips,
+    )
+
+    dword = struct.unpack("<I", socket.inet_aton("23.218.12.34"))[0]
+    assert _ipv4_dword_to_str(dword) == "23.218.12.34"
 
     def fake_upstream(raw_query: bytes) -> bytes:
         req = DNSRecord.parse(raw_query)
@@ -500,17 +511,41 @@ def test_reblocking_records_public_ips_and_cuts_active_sockets_safely() -> None:
         cmds.append(list(args))
         return _ok_proc()
 
+    clear_temp_ip_block(runner=fake_runner)
+    cmds.clear()
+
+    # Chan TikTok truoc, sau do chan tiep YouTube -> PHAI giu CA HAI IP (khong ghi de).
     assert (
         block_active_ips_temporarily(
-            ["23.218.12.34", "127.0.0.1", "192.168.1.8"], runner=fake_runner
+            ["23.218.12.34", "127.0.0.1", "192.168.1.8"],
+            domain_key="tiktok.com",
+            runner=fake_runner,
+        )
+        is True
+    )
+    assert (
+        block_active_ips_temporarily(
+            ["142.250.190.46"],
+            domain_key="youtube.com",
+            runner=fake_runner,
         )
         is True
     )
     add_cmds = [c for c in cmds if "add" in c and "OGK-DNS-Guard-Cut-Blocked-IPs" in " ".join(c)]
-    assert len(add_cmds) == 1
-    assert "remoteip=23.218.12.34" in add_cmds[0]
-    assert "127.0.0.1" not in " ".join(add_cmds[0])
-    assert "192.168.1.8" not in " ".join(add_cmds[0])
+    assert len(add_cmds) == 2
+    assert "23.218.12.34" in " ".join(add_cmds[-1])
+    assert "142.250.190.46" in " ".join(add_cmds[-1])
+    assert "127.0.0.1" not in " ".join(add_cmds[-1])
+    assert "192.168.1.8" not in " ".join(add_cmds[-1])
+
+    # Mo chan rieng tiktok.com -> go IP TikTok nhung VAN giu IP YouTube!
+    cmds.clear()
+    assert unblock_temp_domain_ips({"tiktok.com"}, runner=fake_runner) is True
+    add_after_unblock = [c for c in cmds if "add" in c]
+    assert len(add_after_unblock) == 1
+    assert "142.250.190.46" in " ".join(add_after_unblock[0])
+    assert "23.218.12.34" not in " ".join(add_after_unblock[0])
+
     assert clear_temp_ip_block(runner=fake_runner) is True
 
 

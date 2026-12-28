@@ -59,7 +59,6 @@ from agent.platform_win import (
     apply_local_token_acl,
     block_active_ips_temporarily,
     clear_hosts_managed_block,
-    clear_temp_ip_block,
     configure_service_recovery,
     ensure_all_interfaces_loopback_dns,
     flush_dns_cache,
@@ -82,6 +81,7 @@ from agent.platform_win import (
     restore_interface_dns_dhcp,
     restore_interface_dns_dhcp_ipv6,
     sync_hosts_doh_block,
+    unblock_temp_domain_ips,
     verify_local_token,
 )
 from agent.timekeeper import VALID_EVENT_TYPES, Timekeeper, default_schedule_6_11
@@ -990,12 +990,32 @@ class OGKAgentCore:
         newly_blocked = dns_pol.blocked - prev_dns_blocked
         newly_unblocked = prev_dns_blocked - dns_pol.blocked
         if self.config.manage_system_dns:
+            if newly_unblocked:
+                unblock_temp_domain_ips(newly_unblocked)
             if newly_blocked:
-                stale_ips = self.dns_engine.get_recent_ips_for_domains(newly_blocked)
-                if stale_ips:
-                    block_active_ips_temporarily(stale_ips, duration_sec=18.0)
-            elif newly_unblocked:
-                clear_temp_ip_block()
+                # Nhom theo tung ten mien goc de khi chan lien tiep (vd TikTok roi YouTube)
+                # KHONG ghi de nhau, va cat ngay socket TCP dang ESTABLISHED bang SetTcpEntry.
+                raw_newly_blocked = [
+                    str(d).strip().lower().rstrip(".")
+                    for d in ((policy.get("domain_rules") or {}).get("blocked") or [])
+                    if str(d).strip().lower().rstrip(".") in newly_blocked
+                ]
+                cut_keys = raw_newly_blocked or sorted(newly_blocked)
+
+                def _cut_sockets_async(keys: list[str]) -> None:
+                    for dom_key in keys:
+                        ips = self.dns_engine.get_recent_ips_for_domains({dom_key})
+                        if not ips:
+                            ips = self.dns_engine.resolve_upstream_ips_best_effort(dom_key)
+                        if ips:
+                            block_active_ips_temporarily(ips, domain_key=dom_key, duration_sec=65.0)
+
+                threading.Thread(
+                    target=_cut_sockets_async,
+                    args=(cut_keys,),
+                    name="ogk-cut-sockets",
+                    daemon=True,
+                ).start()
 
         if persist:
             self.store.save_policy(policy)

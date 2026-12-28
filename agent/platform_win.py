@@ -25,9 +25,11 @@ import os
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -1163,6 +1165,94 @@ _HOSTS_END = "# END OGK MANAGED BLOCK"
 _TEMP_IP_BLOCK_RULE = "OGK-DNS-Guard-Cut-Blocked-IPs"
 _temp_ip_block_lock = threading.Lock()
 _temp_ip_block_timer: threading.Timer | None = None
+_temp_blocked_domain_ips: dict[str, tuple[set[str], float]] = {}
+
+_MIB_TCP_STATE_ESTAB = 5
+_MIB_TCP_STATE_DELETE_TCB = 12
+
+
+def _ipv4_dword_to_str(addr_dword: int) -> str:
+    """Chuyen dia chi IPv4 dang Windows DWORD (network byte order) thanh chuoi dotted."""
+    return socket.inet_ntoa(struct.pack("<I", int(addr_dword) & 0xFFFFFFFF))
+
+
+def terminate_tcp_connections_to_ips(ips: Sequence[str]) -> int:
+    """Ngat ngay cac ket noi TCP IPv4 dang ESTABLISHED toi cac IP cong khai bi chan.
+
+    Ly do: Windows Firewall la stateful nen them luat chan moi KHONG ngat cac ket noi
+    HTTP/2 (TCP/443) da mo san trong Chrome/Edge (vi du tab TikTok/YouTube vua mo).
+    Goi ``iphlpapi.dll::GetTcpTable`` + ``SetTcpEntry(..., MIB_TCP_STATE_DELETE_TCB=12)``
+    gui TCP RST cat dung cac ket noi toi IP bi chan ma KHONG dong trinh duyet va KHONG
+    anh huong cac tab khac (hoc tap, dashboard, mang LAN).
+    """
+    if sys.platform != "win32":
+        return 0
+    target_ips: set[str] = set()
+    for raw in ips:
+        try:
+            addr = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            continue
+        if addr.version == 4 and addr.is_global:
+            target_ips.add(str(addr))
+    if not target_ips:
+        return 0
+
+    class _MibTcpRow(ctypes.Structure):
+        _fields_ = [
+            ("dwState", ctypes.c_uint32),
+            ("dwLocalAddr", ctypes.c_uint32),
+            ("dwLocalPort", ctypes.c_uint32),
+            ("dwRemoteAddr", ctypes.c_uint32),
+            ("dwRemotePort", ctypes.c_uint32),
+        ]
+
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlpapi.GetTcpTable.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.wintypes.BOOL,
+        ]
+        iphlpapi.GetTcpTable.restype = ctypes.c_uint32
+        iphlpapi.SetTcpEntry.argtypes = [ctypes.POINTER(_MibTcpRow)]
+        iphlpapi.SetTcpEntry.restype = ctypes.c_uint32
+
+        buf_size = ctypes.c_uint32(0)
+        rc = iphlpapi.GetTcpTable(None, ctypes.byref(buf_size), False)
+        if rc not in (0, 122) or buf_size.value < 4:  # 122 = ERROR_INSUFFICIENT_BUFFER
+            return 0
+        raw_buf = ctypes.create_string_buffer(buf_size.value + 1024)
+        buf_size.value = len(raw_buf)
+        rc = iphlpapi.GetTcpTable(raw_buf, ctypes.byref(buf_size), False)
+        if rc != 0:
+            return 0
+
+        num_entries = struct.unpack_from("<I", raw_buf.raw, 0)[0]
+        row_size = ctypes.sizeof(_MibTcpRow)
+        max_rows = max(0, (buf_size.value - 4) // row_size)
+        count = min(num_entries, max_rows)
+        killed = 0
+        for idx in range(count):
+            offset = 4 + idx * row_size
+            row = _MibTcpRow.from_buffer_copy(raw_buf.raw[offset : offset + row_size])
+            if row.dwState != _MIB_TCP_STATE_ESTAB:
+                continue
+            remote_ip = _ipv4_dword_to_str(row.dwRemoteAddr)
+            if remote_ip not in target_ips:
+                continue
+            row.dwState = _MIB_TCP_STATE_DELETE_TCB
+            if iphlpapi.SetTcpEntry(ctypes.byref(row)) == 0:
+                killed += 1
+        if killed:
+            LOGGER.info(
+                "[L3][agent ] Terminated %d established TCP socket(s) to newly-blocked IP(s)",
+                killed,
+            )
+        return killed
+    except OSError as exc:
+        LOGGER.warning("[L3][agent ] Unable to terminate active TCP sockets: %s", exc)
+        return 0
 
 
 def apply_browser_doh_disable(*, runner: CommandRunner | None = None) -> bool:
@@ -1274,55 +1364,42 @@ def apply_dns_firewall_guard(*, runner: CommandRunner | None = None) -> bool:
     return ok_all
 
 
-def clear_temp_ip_block(*, runner: CommandRunner | None = None) -> bool:
-    """Go luat Firewall tam thoi cat socket cua ten mien vua chan lai."""
-    global _temp_ip_block_timer
-    with _temp_ip_block_lock:
-        if _temp_ip_block_timer is not None:
-            _temp_ip_block_timer.cancel()
-            _temp_ip_block_timer = None
-    if sys.platform != "win32" and runner is None:
-        return True
-    exec_fn = runner or _default_command_runner
-    exec_fn(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={_TEMP_IP_BLOCK_RULE}"])
-    return True
-
-
-def block_active_ips_temporarily(
-    ips: Sequence[str],
+def _sync_temp_ip_firewall_locked(
+    exec_fn: CommandRunner,
     *,
-    duration_sec: float = 18.0,
-    runner: CommandRunner | None = None,
+    schedule_timer: bool,
 ) -> bool:
-    """Chan tam thoi (mac dinh 18s) cac IP cong khai vua phan giai cua mien moi bi chan lai.
-
-    Ly do: Khi phu huynh vua mo chan roi chan lai ngay (vd tiktok.com), trinh duyet van
-    giu socket TCP/443 dang mo va cache DNS noi bo ~15s. Chan tam cac IP nay trong 18s
-    buoc trinh duyet ngat ngay ket noi cu va phai hoi lai OGK DNS Proxy (-> NXDOMAIN),
-    sau do tu dong go luat de khong anh huong cac trang khac dung chung CDN.
-    """
+    """Dong bo luat Firewall tam thoi tu tap ``_temp_blocked_domain_ips`` dang con han."""
     global _temp_ip_block_timer
-    valid_ips: list[str] = []
+    now = time.monotonic()
+    expired = [k for k, (_ips, exp) in _temp_blocked_domain_ips.items() if exp <= now]
+    for k in expired:
+        _temp_blocked_domain_ips.pop(k, None)
+
+    if _temp_ip_block_timer is not None:
+        _temp_ip_block_timer.cancel()
+        _temp_ip_block_timer = None
+
+    exec_fn(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={_TEMP_IP_BLOCK_RULE}"])
+
+    merged_ips: list[str] = []
     seen: set[str] = set()
-    for raw in ips:
-        try:
-            addr = ipaddress.ip_address(str(raw).strip())
-        except ValueError:
-            continue
-        if not addr.is_global:
-            continue
-        norm = str(addr)
-        if norm not in seen:
-            seen.add(norm)
-            valid_ips.append(norm)
-        if len(valid_ips) >= 64:
+    next_expiry: float | None = None
+    for ip_set, exp in _temp_blocked_domain_ips.values():
+        if next_expiry is None or exp < next_expiry:
+            next_expiry = exp
+        for ip_str in sorted(ip_set):
+            if ip_str not in seen:
+                seen.add(ip_str)
+                merged_ips.append(ip_str)
+            if len(merged_ips) >= 128:
+                break
+        if len(merged_ips) >= 128:
             break
-    if not valid_ips:
-        return False
-    if sys.platform != "win32" and runner is None:
+
+    if not merged_ips:
         return True
-    exec_fn = runner or _default_command_runner
-    clear_temp_ip_block(runner=exec_fn)
+
     res = exec_fn(
         [
             "netsh",
@@ -1333,7 +1410,7 @@ def block_active_ips_temporarily(
             f"name={_TEMP_IP_BLOCK_RULE}",
             "dir=out",
             "action=block",
-            f"remoteip={','.join(valid_ips)}",
+            f"remoteip={','.join(merged_ips)}",
         ]
     )
     if res.returncode != 0:
@@ -1341,18 +1418,110 @@ def block_active_ips_temporarily(
             "[L3][agent ] Failed adding temporary IP cut rule: %s", res.stderr or res.stdout
         )
         return False
-    if duration_sec > 0 and runner is None:
-        with _temp_ip_block_lock:
-            timer = threading.Timer(duration_sec, clear_temp_ip_block)
-            timer.daemon = True
-            timer.start()
-            _temp_ip_block_timer = timer
-    LOGGER.info(
-        "[L3][agent ] Cutting active sockets to %d newly-blocked IP(s) for %.0fs",
-        len(valid_ips),
-        duration_sec,
-    )
+
+    if schedule_timer and next_expiry is not None:
+        delay = max(1.0, next_expiry - now)
+
+        def _expire_tick() -> None:
+            with _temp_ip_block_lock:
+                _sync_temp_ip_firewall_locked(_default_command_runner, schedule_timer=True)
+
+        timer = threading.Timer(delay, _expire_tick)
+        timer.daemon = True
+        timer.start()
+        _temp_ip_block_timer = timer
     return True
+
+
+def clear_temp_ip_block(*, runner: CommandRunner | None = None) -> bool:
+    """Go toan bo luat Firewall tam thoi cat socket cua ten mien vua chan lai."""
+    global _temp_ip_block_timer
+    with _temp_ip_block_lock:
+        _temp_blocked_domain_ips.clear()
+        if _temp_ip_block_timer is not None:
+            _temp_ip_block_timer.cancel()
+            _temp_ip_block_timer = None
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    exec_fn(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={_TEMP_IP_BLOCK_RULE}"])
+    return True
+
+
+def unblock_temp_domain_ips(
+    domain_keys: Sequence[str] | set[str] | frozenset[str],
+    *,
+    runner: CommandRunner | None = None,
+) -> bool:
+    """Go ngay cac IP tam chan cua rieng ten mien vua duoc mo chan (giu nguyen mien khac)."""
+    norm_keys = {str(k).strip().lower().rstrip(".") for k in domain_keys if str(k).strip()}
+    if not norm_keys:
+        return True
+    with _temp_ip_block_lock:
+        changed = False
+        for key in norm_keys:
+            if key in _temp_blocked_domain_ips:
+                _temp_blocked_domain_ips.pop(key, None)
+                changed = True
+        if not changed:
+            return True
+        if sys.platform != "win32" and runner is None:
+            return True
+        exec_fn = runner or _default_command_runner
+        return _sync_temp_ip_firewall_locked(exec_fn, schedule_timer=(runner is None))
+
+
+def block_active_ips_temporarily(
+    ips: Sequence[str],
+    *,
+    domain_key: str = "default",
+    duration_sec: float = 65.0,
+    runner: CommandRunner | None = None,
+) -> bool:
+    """Cat socket TCP dang mo va chan tam thoi (mac dinh 65s) cac IP cong khai cua mien vua chan.
+
+    Ly do:
+    1. ``terminate_tcp_connections_to_ips`` gui TCP RST ngat ngay ket noi HTTP/2 dang ESTABLISHED
+       (vi Windows Firewall stateful khong tu ngat ket noi da thiet lap truoc do).
+    2. Cong don IP theo tung ``domain_key`` (khong ghi de khi phu huynh chan lien tiep TikTok
+       roi YouTube) va giu 65s (> cache HostResolver 60s cua Chrome) roi tu dong go.
+    """
+    valid_ips: set[str] = set()
+    for raw in ips:
+        try:
+            addr = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            continue
+        if not addr.is_global:
+            continue
+        valid_ips.add(str(addr))
+        if len(valid_ips) >= 64:
+            break
+    if not valid_ips:
+        return False
+
+    if runner is None:
+        terminate_tcp_connections_to_ips(sorted(valid_ips))
+
+    key = str(domain_key or "default").strip().lower().rstrip(".") or "default"
+    expiry = time.monotonic() + max(1.0, float(duration_sec))
+    with _temp_ip_block_lock:
+        existing_ips, _ = _temp_blocked_domain_ips.get(key, (set(), 0.0))
+        _temp_blocked_domain_ips[key] = (existing_ips | valid_ips, expiry)
+        if sys.platform != "win32" and runner is None:
+            return True
+        exec_fn = runner or _default_command_runner
+        ok = _sync_temp_ip_firewall_locked(
+            exec_fn, schedule_timer=(duration_sec > 0 and runner is None)
+        )
+    if ok:
+        LOGGER.info(
+            "[L3][agent ] Cutting active sockets for %s (%d IP(s), %.0fs)",
+            key,
+            len(valid_ips),
+            duration_sec,
+        )
+    return ok
 
 
 def remove_dns_firewall_guard(*, runner: CommandRunner | None = None) -> bool:
