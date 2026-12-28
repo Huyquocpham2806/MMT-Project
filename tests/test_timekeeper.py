@@ -440,3 +440,54 @@ def test_pinned_timezone_bounded_unlock_and_offline_forward_jump_defense() -> No
     )
     tk_offline.restore_state(saved_old)
     assert tk_offline.tick().state == "locked"
+
+
+def test_add_time_and_unlock_grant_real_remaining_minutes_even_when_used_exceeds_lowered_quota() -> (
+    None
+):
+    """Khi tre da dung 40p roi phu huynh ha quota xuong 1p -> add_time(15) phai cap du 15p (khong bi 0s)."""
+    clock = FakeClock(datetime(2026, 12, 28, 7, 0, 0, tzinfo=UTC))  # 14:00 VN (trong lich)
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 90, "weekend": 120}),
+        monotonic_fn=lambda: clock.mono,
+        wall_clock_fn=lambda: clock.wall,
+        local_tz=VN_TZ,
+    )
+
+    # Tre da dung 40 phut (2400s).
+    clock.advance(2400)
+    tk.tick()
+    assert tk.used_sec_today == 2400
+
+    # Phu huynh ha quota ngay thuong xuong 1 phut (60s) -> vao grace -> khoa.
+    tk.update_policy(
+        _make_policy_dict(policy_version=2, daily_quota_min={"weekday": 1, "weekend": 120})
+    )
+    clock.advance(1)
+    assert tk.tick().state == "grace"
+    clock.advance(61)
+    assert tk.tick().state == "locked"
+    assert tk.get_status()["remaining_min"] == 0.0
+
+    # 1. Phu huynh duyet xin them 15 phut -> tre PHAI co dung 15.0 phut con lai (900s)!
+    tk.apply_command("add_time", minutes=15, set_by="Bố Huy")
+    assert tk.remaining_sec() == pytest.approx(900.0)
+    assert tk.get_status()["remaining_min"] == pytest.approx(15.0)
+    clock.advance(10)
+    r_active = tk.tick()
+    assert r_active.state == "active"
+    assert r_active.remaining_sec == pytest.approx(890.0)
+
+    # 2. Het 15 phut do -> khoa -> phu huynh bam Mo khoa (unlock 30p) -> hien dung 30.0 phut!
+    clock.advance(900)
+    tk.tick()
+    clock.advance(61)
+    assert tk.tick().state == "locked"
+    tk.apply_command("unlock", minutes=30, set_by="Bố Huy")
+    assert tk.remaining_sec() == pytest.approx(1800.0)
+    assert tk.get_status()["remaining_min"] == pytest.approx(30.0)
+    clock.advance(60)
+    r_unlock = tk.tick()
+    assert r_unlock.state == "active"
+    assert r_unlock.remaining_sec == pytest.approx(1740.0)

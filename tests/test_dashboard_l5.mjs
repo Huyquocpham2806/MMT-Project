@@ -136,3 +136,21 @@ test('clearing after deletion invalidates a pending request list', async () => {
   resolve(fixture()); await loading;
   assert.equal(document.getElementById('requests').children.length, 0);
 });
+
+test('more_time request shows selectable minutes and sends chosen minutes on approve', async () => {
+  const { encodeResponse } = await import('../dashboard/integration.mjs');
+  const { $, calls } = await setup({
+    encode: encodeResponse,
+    rows: [{ id: 'req_time_1', kind: 'more_time', subject: '', note: 'Em làm nốt bài tập' }],
+  });
+  const form = $('requests').children[0].children[2];
+  const minSelect = form.children[1].children[0];
+  const approveBtn = form.children[2];
+  assert.equal(approveBtn.textContent, 'Đồng ý (+15 phút)');
+  minSelect.value = '30';
+  await minSelect.trigger('change');
+  assert.equal(approveBtn.textContent, 'Đồng ý (+30 phút)');
+  await approveBtn.trigger('click');
+  const post = calls.find(c => c.path === '/requests/req_time_1/respond' && c.method === 'POST');
+  assert.deepEqual(post.body, { decision: 'approved', minutes: 30, reply: '' });
+});

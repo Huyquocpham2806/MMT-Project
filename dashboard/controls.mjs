@@ -127,7 +127,7 @@ export function mountControls({ document, api = requestJson, search = '',
     } catch (error) { say(`Chưa gửi được lệnh: ${error.message}`); }
     finally { setBusy(false); }
   }
-  async function respond(row, approved, note) {
+  async function respond(row, approved, note, minutes) {
     if (childView || busy || $('emergency-controls').disabled || !$('report-child').value) return;
     if (typeof note !== 'string' || note.length > 500 || /https?:\/\/|www\./i.test(note)) {
       say('Lời nhắn tối đa 500 ký tự, không chứa URL.'); return;
@@ -135,7 +135,10 @@ export function mountControls({ document, api = requestJson, search = '',
     setBusy(true);
     try {
       // Wire keys must come from a confirmed adapter, never from guessed JSON fields.
-      const body = encode({ approved, note: note.trim() });
+      const payloadArg = row.kind === 'more_time' && approved && Number.isInteger(minutes)
+        ? { approved, note: note.trim(), minutes }
+        : { approved, note: note.trim() };
+      const body = encode(payloadArg);
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Thiếu body phản hồi đã chốt');
       await api(`/requests/${encodeURIComponent(row.id)}/respond`, 'POST', body);
       if (approved && row.kind === 'unblock' && row.subject) {
@@ -143,7 +146,12 @@ export function mountControls({ document, api = requestJson, search = '',
         if (norm && !approvedUnblocks.includes(norm)) approvedUnblocks = [norm, ...approvedUnblocks];
         renderRecentUnblocks();
       }
-      say('Server đã nhận phản hồi. Chưa xác nhận thay đổi trên máy trẻ.');
+      const grantedMin = Number.isInteger(minutes) ? minutes : 15;
+      say(
+        row.kind === 'more_time' && approved
+          ? `Đã đồng ý cấp thêm +${grantedMin} phút và đẩy lệnh tới máy trẻ.`
+          : 'Server đã nhận phản hồi. Chưa xác nhận thay đổi trên máy trẻ.',
+      );
       await loadRequests();
     } catch (error) { say(`Chưa gửi được phản hồi: ${error.message}`); }
     finally { setBusy(false); }
@@ -177,11 +185,37 @@ export function mountControls({ document, api = requestJson, search = '',
         input.setAttribute('aria-label', 'Lời nhắn trả lời'); label.append(input);
         form.addEventListener('submit', event => event.preventDefault());
         form.append(label);
-        for (const [approved, text] of [[true, 'Đồng ý'], [false, 'Từ chối']]) {
+        let minutesSelect = null;
+        if (row.kind === 'more_time') {
+          const minLabel = document.createElement('label');
+          minLabel.textContent = 'Số phút cấp thêm cho con';
+          minutesSelect = document.createElement('select');
+          minutesSelect.setAttribute('aria-label', 'Số phút cấp thêm');
+          for (const mins of [5, 10, 15, 30, 60]) {
+            const opt = document.createElement('option');
+            opt.value = String(mins);
+            opt.textContent = `+${mins} phút`;
+            minutesSelect.append(opt);
+          }
+          minutesSelect.value = '15';
+          minLabel.append(minutesSelect);
+          form.append(minLabel);
+        }
+        let approveBtn = null;
+        for (const [approved, text] of [[true, row.kind === 'more_time' ? 'Đồng ý (+15 phút)' : 'Đồng ý'], [false, 'Từ chối']]) {
           const button = document.createElement('button'); button.type = 'button'; button.textContent = text;
           button.disabled = busy;
-          button.addEventListener('click', () => respond(row, approved, input.value));
+          if (approved) approveBtn = button;
+          button.addEventListener('click', () => {
+            const chosen = minutesSelect ? Number.parseInt(minutesSelect.value, 10) : undefined;
+            return respond(row, approved, input.value, Number.isInteger(chosen) ? chosen : undefined);
+          });
           rowButtons.push(button); form.append(button);
+        }
+        if (minutesSelect && approveBtn) {
+          minutesSelect.addEventListener('change', () => {
+            approveBtn.textContent = `Đồng ý (+${minutesSelect.value} phút)`;
+          });
         }
         article.append(title, note, form); $('requests').append(article);
       }

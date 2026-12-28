@@ -632,7 +632,12 @@ class Timekeeper:
                 raise ValueError("minutes cho lenh add_time phai > 0")
             was_locked = self._state == "locked"
             add_sec = add_min * 60
-            self._bonus_sec_today += add_sec
+            # Neu tre da dung vuot han muc (vi du phu huynh ha quota xuong 1 phut sau khi
+            # tre da dung 40 phut), bu phan vuot muc truoc khi cong +add_min de tre thuc su
+            # nhan du dung +add_min phut ke tu thoi diem phu huynh cap them (khong bi 0 giay).
+            local_now = self._trusted_local_now(mono)
+            deficit = max(0.0, self._used_sec_today - self._daily_budget_sec(local_now))
+            self._bonus_sec_today += deficit + add_sec
             self._manual_lock = False
             self._grace_deadline_mono = None
             self._lock_event_emitted = False
@@ -646,9 +651,10 @@ class Timekeeper:
             self._warned_thresholds = {w for w in self._warned_thresholds if rem <= w * 60.0}
             events.append(self._make_event("override_granted", "add_time", add_sec, mono))
             LOGGER.info(
-                "[L5][agent ] Executed urgent command ADD_TIME +%d min by %s",
+                "[L5][agent ] Executed urgent command ADD_TIME +%d min by %s (rem=%.1fm)",
                 add_min,
                 actor,
+                rem / 60.0,
             )
 
         else:
@@ -761,6 +767,9 @@ class Timekeeper:
 
         budget_sec = self._daily_budget_sec(local_now)
         remaining_sec = max(0.0, budget_sec - self._used_sec_today)
+        if unlock_override_active and self._unlock_override_until_mono is not None:
+            override_rem = max(0.0, self._unlock_override_until_mono - now_mono)
+            remaining_sec = max(remaining_sec, override_rem)
 
         # 6. Neu van con han muc ngay -> phat canh bao 10 / 5 / 1 phut.
         if remaining_sec > 0.0 or unlock_override_active:
@@ -915,7 +924,11 @@ class Timekeeper:
             )
         ):
             return 0.0
-        return max(0.0, self._daily_budget_sec(local_now) - self._used_sec_today)
+        budget_rem = max(0.0, self._daily_budget_sec(local_now) - self._used_sec_today)
+        if self._has_active_unlock_override(mono) and self._unlock_override_until_mono is not None:
+            override_rem = max(0.0, self._unlock_override_until_mono - mono)
+            return max(budget_rem, override_rem)
+        return budget_rem
 
     def get_status(self, last_block_override: dict[str, str] | None = None) -> dict[str, Any]:
         """Tra ve payload JSON dung chuan GET /status (CONTRACT.md muc 5)."""
