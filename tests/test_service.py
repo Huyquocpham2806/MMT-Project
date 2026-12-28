@@ -332,7 +332,7 @@ def test_sync_heartbeat_urgent_commands_and_purge_flow(tmp_path: Path) -> None:
             enforce_tray_presence=False,
         ),
         sync_client=sync_mock,
-        lock_workstation_fn=lambda: (lock_calls.__setitem__(0, lock_calls[0] + 1) or True),
+        lock_workstation_fn=lambda: lock_calls.__setitem__(0, lock_calls[0] + 1) or True,
     )
 
     hb = core.sync_once()
@@ -393,7 +393,7 @@ def test_nt1_agent_relaunches_tray_and_only_stops_when_ui_genuinely_unavailable(
         monotonic_fn=lambda: mono[0],
         is_user_logged_in_fn=lambda: user_logged_in[0],
         is_tray_running_fn=lambda: tray_running[0],
-        launch_tray_fn=lambda: (relaunch_calls.__setitem__(0, relaunch_calls[0] + 1) or True),
+        launch_tray_fn=lambda: relaunch_calls.__setitem__(0, relaunch_calls[0] + 1) or True,
     )
     core_recover.report_idle(0.0, tray_visible=False)
     assert relaunch_calls[0] == 1
@@ -599,6 +599,7 @@ def test_anti_rollback_command_replay_queue_cap_idle_clamp_and_ipc_rate_limit(
         ),
         store=store,
         monotonic_fn=lambda: mono[0],
+        wall_clock_fn=lambda: datetime(2026, 11, 16, 2, 0, 0, tzinfo=UTC),
     )
 
     # 1. Policy rollback bi tu choi (du chu ky HMAC cua v1 van hop le!).

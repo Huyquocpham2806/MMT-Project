@@ -10,6 +10,7 @@ import os
 import socket
 import sqlite3
 import sys
+import threading
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -218,6 +219,7 @@ class AgentSyncClient:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.creds_path = self.state_dir / "device_creds.dat"
         self.store = LocalSyncStore(self.state_dir / "agent_sync.db")
+        self._flush_lock = threading.Lock()
         self.ca_cert_path = ca_cert_path
         self.pinned_cert_sha256 = pinned_cert_sha256
         self._pin_verified = False
@@ -433,44 +435,45 @@ class AgentSyncClient:
         """Upload queued events to Server and remove acknowledged entries."""
         if self.credentials is None:
             return {"accepted": 0, "duplicates": 0}
-        queued = self.store.peek_events(limit=batch_size)
-        if not queued:
-            return {"accepted": 0, "duplicates": 0}
+        with self._flush_lock:
+            queued = self.store.peek_events(limit=batch_size)
+            if not queued:
+                return {"accepted": 0, "duplicates": 0}
 
-        stale_ids: list[int] = []
-        valid_ids: list[int] = []
-        valid_events: list[dict[str, Any]] = []
-        for row_id, ev in queued:
-            if (
-                ev.get("device_id") != self.credentials.device_id
-                or ev.get("child_id") != self.credentials.child_id
-            ):
-                stale_ids.append(row_id)
-            else:
-                valid_ids.append(row_id)
-                valid_events.append(ev)
+            stale_ids: list[int] = []
+            valid_ids: list[int] = []
+            valid_events: list[dict[str, Any]] = []
+            for row_id, ev in queued:
+                if (
+                    ev.get("device_id") != self.credentials.device_id
+                    or ev.get("child_id") != self.credentials.child_id
+                ):
+                    stale_ids.append(row_id)
+                else:
+                    valid_ids.append(row_id)
+                    valid_events.append(ev)
 
-        if stale_ids:
-            self.store.delete_events(stale_ids)
+            if stale_ids:
+                self.store.delete_events(stale_ids)
+                log_flow(
+                    _logger,
+                    4,
+                    "agent",
+                    f"Discarded {len(stale_ids)} stale events from previous pairing",
+                )
+            if not valid_events:
+                return {"accepted": 0, "duplicates": 0}
+
+            resp = self._request_with_refresh("POST", "/events", json={"events": valid_events})
+            result = resp.json()
+            self.store.delete_events(valid_ids)
             log_flow(
                 _logger,
                 4,
                 "agent",
-                f"Discarded {len(stale_ids)} stale events from previous pairing",
+                f"Flushed {len(valid_events)} queued events (accepted={result['accepted']}, dup={result['duplicates']})",
             )
-        if not valid_events:
-            return {"accepted": 0, "duplicates": 0}
-
-        resp = self._request_with_refresh("POST", "/events", json={"events": valid_events})
-        result = resp.json()
-        self.store.delete_events(valid_ids)
-        log_flow(
-            _logger,
-            4,
-            "agent",
-            f"Flushed {len(valid_events)} queued events (accepted={result['accepted']}, dup={result['duplicates']})",
-        )
-        return result
+            return result
 
     def submit_request(self, kind: str, subject: str, note: str = "") -> dict[str, Any]:
         """Submit a child's transparency request ('more_time' or 'unblock')."""

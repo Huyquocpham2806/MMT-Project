@@ -677,6 +677,17 @@ class Timekeeper:
             local_now = self._trusted_local_now(mono)
             deficit = max(0.0, self._used_sec_today - self._daily_budget_sec(local_now))
             self._bonus_sec_today += deficit + add_sec
+            # Neu dang ngoai khung gio lich 7x48 (vd sau 21:00) ma phu huynh chu dong bam
+            # +15 phut, mo tam cua so lich dung bang so phut vua cap de tre dung duoc ngay
+            # roi tu khoa lai khi het so phut do.
+            if not self._is_schedule_allowed(local_now):
+                base_until = (
+                    self._unlock_override_until_mono
+                    if self._unlock_override_until_mono is not None
+                    and self._unlock_override_until_mono > mono
+                    else mono
+                )
+                self._unlock_override_until_mono = base_until + add_sec
             self._manual_lock = False
             self._grace_deadline_mono = None
             self._lock_event_emitted = False
@@ -808,7 +819,11 @@ class Timekeeper:
         remaining_sec = max(0.0, budget_sec - self._used_sec_today)
         if unlock_override_active and self._unlock_override_until_mono is not None:
             override_rem = max(0.0, self._unlock_override_until_mono - now_mono)
-            remaining_sec = max(remaining_sec, override_rem)
+            # Khi ngoai khung gio lich 7x48 (vd sau 21:00), may se tu khoa ngay khi het
+            # cua so mo tam override_rem (du han muc ngay van con 80 phut).
+            remaining_sec = (
+                override_rem if not schedule_allowed else max(remaining_sec, override_rem)
+            )
 
         # 6. Neu van con han muc ngay -> phat canh bao 10 / 5 / 1 phut.
         if remaining_sec > 0.0 or unlock_override_active:
@@ -955,18 +970,20 @@ class Timekeeper:
         if self._manual_lock:
             return 0.0
         local_now = self._trusted_local_now(mono)
+        schedule_allowed = self._is_schedule_allowed(local_now)
+        unlock_override_active = self._has_active_unlock_override(mono)
         if (
-            not self._is_schedule_allowed(local_now)
-            and not self._has_active_unlock_override(mono)
+            not schedule_allowed
+            and not unlock_override_active
             and not (
                 self._is_offline_expired(mono) and self.policy.offline_mode == "fail_open_limited"
             )
         ):
             return 0.0
         budget_rem = max(0.0, self._daily_budget_sec(local_now) - self._used_sec_today)
-        if self._has_active_unlock_override(mono) and self._unlock_override_until_mono is not None:
+        if unlock_override_active and self._unlock_override_until_mono is not None:
             override_rem = max(0.0, self._unlock_override_until_mono - mono)
-            return max(budget_rem, override_rem)
+            return override_rem if not schedule_allowed else max(budget_rem, override_rem)
         return budget_rem
 
     def get_status(self, last_block_override: dict[str, str] | None = None) -> dict[str, Any]:
@@ -975,6 +992,8 @@ class Timekeeper:
         utc_now = self._trusted_utc_now(now_mono)
         local_now = utc_now.astimezone(self._local_tz)
         rem_sec = self.remaining_sec(now_mono)
+        schedule_allowed = self._is_schedule_allowed(local_now)
+        unlock_override_active = self._has_active_unlock_override(now_mono)
 
         # Tinh moc khoa gan nhat giua (het quota) va (het khung gio lich 7x48).
         next_candidates: list[datetime] = []
@@ -984,9 +1003,15 @@ class Timekeeper:
             next_candidates.append(
                 utc_now + timedelta(seconds=self._grace_deadline_mono - now_mono)
             )
-        sched_lock = self._next_schedule_lock_utc(local_now)
-        if sched_lock is not None:
-            next_candidates.append(sched_lock)
+        if not (not schedule_allowed and unlock_override_active):
+            sched_lock = self._next_schedule_lock_utc(local_now)
+            if sched_lock is not None:
+                if unlock_override_active and self._unlock_override_until_mono is not None:
+                    override_until_utc = utc_now + timedelta(
+                        seconds=max(0.0, self._unlock_override_until_mono - now_mono)
+                    )
+                    sched_lock = max(sched_lock, override_until_utc)
+                next_candidates.append(sched_lock)
         next_lock_at = _format_utc_iso(min(next_candidates)) if next_candidates else None
 
         # Bao dam khi remaining_min == 0 luon co du {subject, reason, set_by}

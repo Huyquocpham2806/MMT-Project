@@ -15,7 +15,6 @@ from fastapi.testclient import TestClient
 from agent.service import AgentConfig, OGKAgentCore, PolicyVerificationError
 from agent.sync import AgentSyncClient
 from agent.tray.l3 import block_explanation, format_transparency
-from common.schemas import default_schedule_6_11
 from server.config import Settings
 from server.main import create_app
 
@@ -153,7 +152,7 @@ def test_full_abc_lifecycle_enroll_hmac_dns_ipc_tray_child_view_requests_and_pur
                 "age_group": "6-11",
                 "set_by": "Mẹ",
                 "daily_quota_min": {"weekday": 3, "weekend": 3},
-                "schedule": default_schedule_6_11(),
+                "schedule": [[1] * 48 for _ in range(7)],
                 "warnings_min": [10, 5, 1],
                 "grace_sec": 60,
                 "app_rules": {"mode": "blocklist", "items": []},
@@ -197,9 +196,7 @@ def test_full_abc_lifecycle_enroll_hmac_dns_ipc_tray_child_view_requests_and_pur
         assert allow_reply.header.rcode == RCODE.NOERROR
 
         block_reply = DNSRecord.parse(
-            core.dns_engine.handle_dns_packet(
-                DNSRecord.question("play.example-games.test").pack()
-            )
+            core.dns_engine.handle_dns_packet(DNSRecord.question("play.example-games.test").pack())
         )
         assert block_reply.header.rcode == RCODE.NXDOMAIN
 

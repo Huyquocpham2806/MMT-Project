@@ -516,3 +516,28 @@ def test_add_time_and_unlock_grant_real_remaining_minutes_even_when_used_exceeds
     tk.apply_command("unlock", set_by="Bố Huy")
     assert tk.remaining_sec() == pytest.approx(900.0)
     assert tk.get_status()["remaining_min"] == pytest.approx(15.0)
+
+    # 5. Sau 21:00 (ngoai khung 07:00-21:00), du han muc ngay van con 90p nhung phu huynh
+    # bam +15 phut -> phai hien DUNG 15.0 phut con lai (khong phai 105p), next_lock_at sau
+    # dung 15 phut, va tu khoa lai ngay khi het 15 phut do!
+    night_clock = FakeClock(datetime(2026, 12, 28, 14, 45, 0, tzinfo=UTC))  # 21:45 VN
+    tk_night = Timekeeper(
+        device_id="dev_01",
+        policy=_make_policy_dict(daily_quota_min={"weekday": 90, "weekend": 120}),
+        monotonic_fn=lambda: night_clock.mono,
+        wall_clock_fn=lambda: night_clock.wall,
+        local_tz=VN_TZ,
+    )
+    night_clock.advance(1)
+    assert tk_night.tick().state == "locked"
+    tk_night.apply_command("add_time", minutes=15, set_by="Bố Huy")
+    assert tk_night.remaining_sec() == pytest.approx(900.0)
+    night_status = tk_night.get_status()
+    assert night_status["remaining_min"] == pytest.approx(15.0)
+    assert night_status["next_lock_at"] == "2026-12-28T15:00:01Z"
+    night_clock.advance(60)
+    r_night = tk_night.tick()
+    assert r_night.state == "active"
+    assert r_night.remaining_sec == pytest.approx(840.0)
+    night_clock.advance(14 * 60 + 1)  # qua dung 15 phut mo them ban dem
+    assert tk_night.tick().state == "locked"
