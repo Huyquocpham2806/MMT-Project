@@ -491,3 +491,17 @@ def test_add_time_and_unlock_grant_real_remaining_minutes_even_when_used_exceeds
     r_unlock = tk.tick()
     assert r_unlock.state == "active"
     assert r_unlock.remaining_sec == pytest.approx(1740.0)
+
+    # 3. Phu huynh vao Luat dung may HA han muc ngay thuong (tu 20p -> 1p) -> xoa bonus/override cu,
+    # ep vao grace/khoa ngay lap tuc chu khong giu 30p unlock cu!
+    tk.update_policy(
+        _make_policy_dict(policy_version=3, daily_quota_min={"weekday": 20, "weekend": 120})
+    )
+    tk.apply_command("add_time", minutes=15, set_by="Bố Huy")
+    assert tk.remaining_sec() >= 900.0
+    tk.update_policy(
+        _make_policy_dict(policy_version=4, daily_quota_min={"weekday": 1, "weekend": 120})
+    )
+    assert tk.remaining_sec() == 0.0
+    clock.advance(1)
+    assert tk.tick().state == "grace"

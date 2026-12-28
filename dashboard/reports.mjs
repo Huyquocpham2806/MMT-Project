@@ -269,7 +269,7 @@ export function mountLiveMonitor({
     timer = setIntervalFn(() => {
       refreshDevices();
       if (typeof onAutoRefresh === 'function') onAutoRefresh();
-    }, 10000);
+    }, 3000);
   }
 
   async function start() {
@@ -279,7 +279,7 @@ export function mountLiveMonitor({
     $('auto-refresh')?.addEventListener('change', startAuto);
     for (const id of ['lock-now', 'unlock-now', 'add-time']) {
       $(id)?.addEventListener('click', () => {
-        if (typeof setTimeoutFn === 'function') setTimeoutFn(refreshDevices, 2000);
+        if (typeof setTimeoutFn === 'function') setTimeoutFn(refreshDevices, 700);
       });
     }
     await refreshDevices();
@@ -297,7 +297,7 @@ if (typeof document !== 'undefined') {
   const reports = mountReports({ ...options, onDeleted: controls.clear });
   const monitor = mountLiveMonitor({
     ...options,
-    onAutoRefresh: () => Promise.all([reports.load(), controls.loadRequests()]),
+    onAutoRefresh: () => Promise.all([reports.load(), controls.loadRequests({ background: true })]),
   });
   await reports.start();
   await controls.start();

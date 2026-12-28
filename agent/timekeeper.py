@@ -525,12 +525,37 @@ class Timekeeper:
         new_policy = (
             policy if isinstance(policy, TimePolicy) else TimePolicy.from_policy_dict(policy)
         )
-        old_version = self.policy.policy_version
+        old_policy = self.policy
+        old_version = old_policy.policy_version
+        now_mono = self._monotonic_fn()
+        old_local_now = self._trusted_local_now(now_mono)
+        old_is_weekend = old_local_now.weekday() >= 5
+        old_today_quota_min = (
+            old_policy.weekend_quota_min if old_is_weekend else old_policy.weekday_quota_min
+        )
+
         self.policy = new_policy
         if self._explicit_local_tz is None:
             self._local_tz = _resolve_policy_tz(self.policy.timezone)
+
+        new_local_now = self._trusted_local_now(now_mono)
+        new_is_weekend = new_local_now.weekday() >= 5
+        new_today_quota_min = (
+            new_policy.weekend_quota_min if new_is_weekend else new_policy.weekday_quota_min
+        )
+
+        # Khi phu huynh chu dong HA han muc ngay xuong thap hon (vd 20p -> 1p), xoa bo
+        # bonus_sec_today & unlock_override cu de han muc moi co hieu luc ngay lap tuc.
+        if new_today_quota_min < old_today_quota_min:
+            self._bonus_sec_today = 0.0
+            self._unlock_override_until_mono = None
+            LOGGER.info(
+                "[L2][agent ] Daily quota tightened (%dm -> %dm); cleared prior bonus/override",
+                old_today_quota_min,
+                new_today_quota_min,
+            )
+
         # Cho phep nhac lai neu phu huynh thay doi nguong/han muc.
-        now_mono = self._monotonic_fn()
         remaining = self.remaining_sec(now_mono)
         if remaining > 0 and not self._manual_lock:
             self._grace_deadline_mono = None

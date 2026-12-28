@@ -379,6 +379,16 @@ class _LockOverlay:
         note_box.pack(fill="x", pady=(2, 10))
         self._note_box = note_box
 
+        def _focus_note(_event: Any = None) -> None:
+            try:
+                win.focus_force()
+                note_box.focus_set()
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("[L3][agent] Focus note skipped")
+
+        note_box.bind("<Button-1>", _focus_note)
+        win.bind("<Map>", _focus_note)
+
         self._status_var = tk.StringVar(value="")
         self._status_lbl = tk.Label(
             req_box,
@@ -426,7 +436,13 @@ class _LockOverlay:
         self._win = win
         self._active = True
         self._pending = False
-        self._enforce_topmost()
+        try:
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            note_box.focus_set()
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("[L3][agent] Initial lock overlay focus skipped")
         self._schedule_keep_top()
 
     def _submit_request(self) -> None:
@@ -477,10 +493,15 @@ class _LockOverlay:
         if not self.is_active:
             return
         try:
-            self._win.deiconify()
-            self._win.attributes("-fullscreen", True)
-            self._win.attributes("-topmost", True)
-            self._win.lift()
+            # Chi keo cua so khoa len tren khi nguoi dung co gang Alt-Tab sang app khac
+            # (focus_displayof() is None). TUYET DOI khong goi deiconify/fullscreen lap lai
+            # khi tre dang nhap ban phim trong o loi nhan, tranh cuop focus cua tk.Text.
+            if self._win.focus_displayof() is None:
+                self._win.attributes("-topmost", True)
+                self._win.lift()
+                self._win.focus_force()
+                if self._note_box is not None:
+                    self._note_box.focus_set()
         except Exception:  # noqa: BLE001
             LOGGER.debug("[L3][agent] Lock overlay lift skipped")
 
@@ -488,7 +509,7 @@ class _LockOverlay:
         if not self.is_active:
             return
         self._enforce_topmost()
-        self._win.after(800, self._schedule_keep_top)
+        self._win.after(1200, self._schedule_keep_top)
 
     def hide(self) -> None:
         self._active = False
@@ -777,7 +798,7 @@ def show_session(icon: TrayIcon) -> None:
                         pass
                     results.put(status)
                     now_m = time.monotonic()
-                    if (now_m - last_summary_at) >= 5.0:
+                    if (now_m - last_summary_at) >= 1.5:
                         last_summary_at = now_m
                         rep = fetch_transparency_report(client)
                         if rep is not None:
@@ -793,7 +814,7 @@ def show_session(icon: TrayIcon) -> None:
                     except queue.Empty:
                         pass
                     results.put(None)
-                stopped.wait(1)
+                stopped.wait(0.4)
         except ValueError:
             results.put(None)
 

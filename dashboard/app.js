@@ -350,7 +350,7 @@ function syncFamilyAutoRefresh() {
     } catch {
       // Ignore transient poll errors.
     }
-  }, 10000);
+  }, 3000);
 }
 
 async function sendQuickCommand(cmd) {
@@ -375,7 +375,7 @@ async function sendQuickCommand(cmd) {
       } catch {
         // Ignore transient poll errors.
       }
-    }, 1800);
+    }, 700);
   } catch (error) {
     ui["quick-cmd-status"].textContent = `Chưa gửi được lệnh: ${error.message}`;
   } finally {

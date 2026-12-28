@@ -156,14 +156,27 @@ export function mountControls({ document, api = requestJson, search = '',
     } catch (error) { say(`Chưa gửi được phản hồi: ${error.message}`); }
     finally { setBusy(false); }
   }
-  async function loadRequests() {
+  async function loadRequests({ background = false } = {}) {
     if (childView || !$('report-child').value) return;
+    // Khong lam mat chu phu huynh dang go trong o tra loi hoac chon so phut khi tu dong lam moi 3s.
+    if (background) {
+      const active = document.activeElement;
+      const reqContainer = $('requests');
+      if (active && reqContainer && typeof reqContainer.contains === 'function' && reqContainer.contains(active)) {
+        return;
+      }
+    }
     const id = $('report-child').value, version = ++generation;
-    $('requests').replaceChildren(); rowButtons.length = 0;
-    $('request-status').textContent = 'Đang tải yêu cầu…';
+    if (!background) {
+      $('requests').replaceChildren(); rowButtons.length = 0;
+      $('request-status').textContent = 'Đang tải yêu cầu…';
+    }
     try {
       const raw = await api(`/children/${encodeURIComponent(id)}/requests`);
       if (version !== generation) return;
+      if (background) {
+        $('requests').replaceChildren(); rowButtons.length = 0;
+      }
       const rawList = Array.isArray(raw?.requests) ? raw.requests : [];
       for (const item of rawList) {
         if (item?.kind === 'unblock' && item?.status === 'approved' && typeof item.subject === 'string') {

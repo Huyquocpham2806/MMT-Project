@@ -1028,10 +1028,17 @@ class OGKAgentCore:
                     LOGGER.warning("[L2][agent ] Failed to mirror policy to sync store: %s", exc)
 
         if self.config.enable_dns_proxy:
-            try:
-                self._flush_dns_fn()
-            except OSError as exc:
-                LOGGER.warning("[L2][agent ] Failed to flush OS DNS cache: %s", exc)
+            if sys.platform == "win32":
+                threading.Thread(
+                    target=self._flush_dns_fn,
+                    name="ogk-flush-dns",
+                    daemon=True,
+                ).start()
+            else:
+                try:
+                    self._flush_dns_fn()
+                except OSError as exc:
+                    LOGGER.warning("[L2][agent ] Failed to flush OS DNS cache: %s", exc)
 
         LOGGER.info(
             "[L2][agent ] Policy v%d verified OK, applied to timekeeper, appctl & dnsproxy",
@@ -1405,7 +1412,12 @@ class OGKAgentCore:
         screen_locked = scm_locked if scm_locked is not None else self._is_workstation_locked_fn()
 
         with self._lock:
+            prev_state = self.timekeeper.state
             tick_result = self.timekeeper.tick(idle_sec=idle_sec, screen_locked=screen_locked)
+
+        if tick_result.state != prev_state:
+            self.persist_runtime_state()
+            self._sync_now_event.set()
 
         for ev in tick_result.events:
             self._record_event(ev)
@@ -1482,6 +1494,19 @@ class OGKAgentCore:
         if server_ver > local_ver:
             new_policy = self.sync_client.fetch_and_verify_policy()
             self.apply_policy(new_policy, persist=True)
+            # Bao lai ngay phien ban & trang thai moi len Server de Dashboard thay tuc thi.
+            with self._lock:
+                updated_ver = self.policy_version
+                updated_used = self.timekeeper.used_sec_today
+                updated_state = self.timekeeper.state
+            try:
+                self.sync_client.heartbeat(
+                    local_policy_version=updated_ver,
+                    used_sec_today=updated_used,
+                    state=updated_state,
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("[L2][agent ] Follow-up heartbeat skipped: %s", exc)
 
         # L5: Thuc thi danh sach lenh cho trong phan hoi heartbeat (du phong khi WS dut).
         for cmd in hb.get("commands") or []:
@@ -1870,8 +1895,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--heartbeat-interval",
         type=float,
-        default=15.0,
-        help="Chu ky dong bo heartbeat/su kien o che do --dev (giay, toi thieu 5s)",
+        default=3.0,
+        help="Chu ky dong bo heartbeat/su kien o che do --dev (giay, toi thieu 2s)",
     )
     parser.add_argument(
         "--lock-mode",
@@ -2006,7 +2031,7 @@ def main(argv: list[str] | None = None) -> int:
                 dns_enable_tcp=bool(parsed.manage_system_dns),
                 manage_system_dns=bool(parsed.manage_system_dns),
                 dns_watchdog_interval_sec=5.0 if parsed.manage_system_dns else 15.0,
-                heartbeat_interval_sec=max(5.0, float(parsed.heartbeat_interval)),
+                heartbeat_interval_sec=max(2.0, float(parsed.heartbeat_interval)),
                 lock_mode=parsed.lock_mode,
                 tray_grace_sec=60.0,
                 enforce_tray_presence=not parsed.no_tray_check,
