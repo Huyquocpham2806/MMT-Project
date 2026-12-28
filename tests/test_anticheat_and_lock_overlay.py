@@ -471,6 +471,49 @@ def test_upstream_dns_ttl_capped_for_fast_reblock() -> None:
     assert reply.rr[0].ttl == 15
 
 
+def test_reblocking_records_public_ips_and_cuts_active_sockets_safely() -> None:
+    """Khi chan lai mien da mo, lay IP cong khai da phan giai va tao luat cat socket tam thoi (khong chan LAN)."""
+    from agent.platform_win import block_active_ips_temporarily, clear_temp_ip_block
+
+    def fake_upstream(raw_query: bytes) -> bytes:
+        req = DNSRecord.parse(raw_query)
+        rep = req.reply()
+        rep.header.ra = 1
+        rep.add_answer(RR(req.q.qname, QTYPE.A, rdata=A("23.218.12.34"), ttl=120))
+        rep.add_answer(RR(req.q.qname, QTYPE.A, rdata=A("192.168.1.8"), ttl=120))
+        return rep.pack()
+
+    engine = DNSFilterEngine(
+        device_id="dev_01",
+        policy=DNSPolicy.from_policy_dict(
+            {"domain_rules": {"blocked": [], "allowed": [], "blocked_categories": []}}
+        ),
+        upstream_forward_fn=fake_upstream,
+    )
+    engine.handle_dns_packet(DNSRecord.question("www.tiktok.com", "A").pack())
+    ips = engine.get_recent_ips_for_domains({"tiktok.com"})
+    assert ips == ["23.218.12.34"]
+
+    cmds: list[list[str]] = []
+
+    def fake_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        cmds.append(list(args))
+        return _ok_proc()
+
+    assert (
+        block_active_ips_temporarily(
+            ["23.218.12.34", "127.0.0.1", "192.168.1.8"], runner=fake_runner
+        )
+        is True
+    )
+    add_cmds = [c for c in cmds if "add" in c and "OGK-DNS-Guard-Cut-Blocked-IPs" in " ".join(c)]
+    assert len(add_cmds) == 1
+    assert "remoteip=23.218.12.34" in add_cmds[0]
+    assert "127.0.0.1" not in " ".join(add_cmds[0])
+    assert "192.168.1.8" not in " ".join(add_cmds[0])
+    assert clear_temp_ip_block(runner=fake_runner) is True
+
+
 def test_blocked_dns_sets_short_soa_negative_ttl_and_unblocking_allows_companion_cdns() -> None:
     """NXDOMAIN phai kem SOA TTL=5s de tranh cache treo sau mo chan; mo tiktok.com cho phep luon CDN."""
 

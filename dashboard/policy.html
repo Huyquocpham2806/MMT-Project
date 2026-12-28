@@ -2,8 +2,8 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css?v=20261228d">
-  <script type="module" src="policy.mjs?v=20261228e"></script>
+  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css?v=20261228f">
+  <script type="module" src="policy.mjs?v=20261228f"></script>
 </head>
 <body class="policy-page">
 <a class="skip-link" href="#main-content">Đến nội dung chính</a>
@@ -25,9 +25,20 @@
   <section class="panel policy-editor">
     <div class="profile-picker"><label for="child">Đang đặt luật cho</label><select id="child" disabled></select></div>
     <p id="draft-note" class="notice">Đang tải luật hiện tại của trẻ…</p>
-    <div id="active-blocks-box" class="active-blocks-box" hidden>
-      <h3>Đang bị chặn — bấm để mở lại ngay cho trẻ</h3>
-      <div id="active-blocks" class="active-blocks-list"></div>
+    <div id="active-blocks-box" class="active-blocks-box parent-only" hidden>
+      <h3>Chặn / Mở chặn nhanh 1 chạm</h3>
+      <div class="quick-block-row">
+        <input id="quick-block-input" type="text" maxlength="120" placeholder="Nhập tên miền (vd: tiktok.com) hoặc app (vd: notepad.exe)">
+        <button id="quick-block-btn" type="button">Chặn ngay</button>
+      </div>
+      <div id="active-blocks-group">
+        <p class="quick-block-sub">Đang bị chặn (bấm để mở ngay cho trẻ):</p>
+        <div id="active-blocks" class="active-blocks-list"></div>
+      </div>
+      <div id="recent-unblocked-section" class="recent-unblocked-section" hidden>
+        <p class="quick-block-sub">Vừa mở chặn — bấm để chặn lại ngay:</p>
+        <div id="recent-unblocked" class="active-blocks-list"></div>
+      </div>
     </div>
     <form id="policy-form">
       <section class="policy-section"><h2>Hạn mức mỗi ngày</h2><p>Chọn thời lượng phù hợp với nhịp sinh hoạt của con.</p>

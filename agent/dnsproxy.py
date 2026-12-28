@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ipaddress
 import logging
 import re
 import socket
@@ -97,9 +98,19 @@ DOMAIN_COMPANION_ALIASES: dict[str, tuple[str, ...]] = {
         "tiktokcdn.com",
         "tiktokcdn-us.com",
         "tiktokcdn-eu.com",
+        "tiktokcdn-in.com",
+        "tiktokcdn-asia.com",
+        "tiktokw.us",
+        "tiktokw.eu",
+        "ttlivecdn.com",
         "musical.ly",
         "byteoversea.com",
         "ttwstatic.com",
+        "ibytedtos.com",
+        "ibyteimg.com",
+        "byteimg.com",
+        "bytegecko.com",
+        "sgsnssdk.com",
     ),
     "youtube.com": ("youtu.be", "ytimg.com", "googlevideo.com"),
     "instagram.com": ("instagr.am", "cdninstagram.com"),
@@ -395,6 +406,7 @@ class DNSFilterEngine:
         self._lock = threading.RLock()
         self._last_block: dict[str, str] | None = None
         self._recent_queries_mono: dict[str, float] = {}
+        self._recent_domain_ips: dict[str, dict[str, float]] = {}
         self._qps_window: deque[float] = deque()
         if isinstance(self.policy, dict):
             self.policy = DNSPolicy.from_policy_dict(self.policy)
@@ -437,6 +449,71 @@ class DNSFilterEngine:
         """Xoa thong tin chan gan nhat."""
         with self._lock:
             self._last_block = None
+
+    def _remember_resolved_ips(self, qname: str, parsed_reply: DNSRecord) -> None:
+        """Ghi nho tam trong RAM cac IP cong khai vua phan giai cho ten mien cap 2.
+
+        Chi luu trong RAM (khong ghi dia, khong gui Server - tuan thu NT2) de khi
+        phu huynh chan lai ten mien ngay sau khi mo, Agent co the cat ngay socket
+        TCP/QUIC dang mo toi cac IP do tren may tre.
+        """
+        dom_2ld = extract_second_level_domain(qname) or qname
+        if not dom_2ld:
+            return
+        ips: list[str] = []
+        for rr in parsed_reply.rr:
+            if rr.rtype in (QTYPE.A, QTYPE.AAAA):
+                raw_ip = str(rr.rdata).strip()
+                try:
+                    addr = ipaddress.ip_address(raw_ip)
+                except ValueError:
+                    continue
+                if addr.is_global:
+                    ips.append(str(addr))
+        if not ips:
+            return
+        now = self.monotonic_fn()
+        with self._lock:
+            if len(self._recent_domain_ips) >= 256 and dom_2ld not in self._recent_domain_ips:
+                oldest = min(
+                    self._recent_domain_ips,
+                    key=lambda k: max(self._recent_domain_ips[k].values(), default=0.0),
+                )
+                self._recent_domain_ips.pop(oldest, None)
+            bucket = self._recent_domain_ips.setdefault(dom_2ld, {})
+            for ip_str in ips:
+                bucket[ip_str] = now
+            if len(bucket) > 64:
+                for old_ip, _ in sorted(bucket.items(), key=lambda kv: kv[1])[: len(bucket) - 64]:
+                    bucket.pop(old_ip, None)
+
+    def get_recent_ips_for_domains(
+        self, domains: set[str] | frozenset[str] | list[str], *, max_age_sec: float = 1800.0
+    ) -> list[str]:
+        """Lay danh sach IP cong khai gan day cua cac ten mien vua bi chan (de cat socket cu)."""
+        now = self.monotonic_fn()
+        targets: set[str] = set()
+        for raw_dom in domains:
+            dom = normalize_domain(str(raw_dom))
+            if not dom:
+                continue
+            dom_2ld = extract_second_level_domain(dom) or dom
+            targets.add(dom)
+            targets.add(dom_2ld)
+            for alias in DOMAIN_COMPANION_ALIASES.get(dom, ()):
+                targets.add(alias)
+        found: set[str] = set()
+        with self._lock:
+            for dom in targets:
+                bucket = self._recent_domain_ips.get(dom)
+                if not bucket:
+                    continue
+                for ip_str, seen_at in list(bucket.items()):
+                    if (now - seen_at) <= max_age_sec:
+                        found.add(ip_str)
+                    else:
+                        bucket.pop(ip_str, None)
+        return sorted(found)
 
     def evaluate_domain(self, raw_domain: str) -> DNSDecision:
         """Danh gia mot ten mien theo thu tu uu tien chuan.
@@ -762,6 +839,8 @@ class DNSFilterEngine:
                                 cname_decision.rule,
                             )
                             return blocked_reply.pack()
+            # Ghi nho IP vua phan giai trong RAM de cat ket noi dang mo neu bi chan lai sau do.
+            self._remember_resolved_ips(qname, parsed_up)
             # Gioi han TTL ban ghi chuyen tiep toi da 15s de khi phu huynh chan lai trang web
             # (vd sau khi tung mo chan tiktok.com), trinh duyet khong giu cache IP cu 5-30 phut.
             if self.max_upstream_ttl_sec > 0:

@@ -18,6 +18,7 @@ import ctypes
 import ctypes.wintypes
 import hashlib
 import hmac
+import ipaddress
 import logging
 import ntpath
 import os
@@ -26,6 +27,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -1158,13 +1160,17 @@ _OGK_FIREWALL_RULES: tuple[tuple[str, list[str]], ...] = (
 
 _HOSTS_BEGIN = "# BEGIN OGK MANAGED BLOCK"
 _HOSTS_END = "# END OGK MANAGED BLOCK"
+_TEMP_IP_BLOCK_RULE = "OGK-DNS-Guard-Cut-Blocked-IPs"
+_temp_ip_block_lock = threading.Lock()
+_temp_ip_block_timer: threading.Timer | None = None
 
 
 def apply_browser_doh_disable(*, runner: CommandRunner | None = None) -> bool:
-    """Tat DNS-over-HTTPS va BuiltInDnsClient tren Chrome, Edge, Coc Coc, Brave, Firefox.
+    """Tat DoH, BuiltInDnsClient va QUIC (HTTP/3) tren Chrome, Edge, Coc Coc, Brave, Firefox.
 
     Ly do bao mat (M3 / F-05): Ngan trinh duyet tu giai ma DNS qua cong 443 bo qua
-    OGK DNS Proxy cuc bo ``127.0.0.1:53``.
+    OGK DNS Proxy cuc bo ``127.0.0.1:53``, va giam tinh trang ket noi QUIC UDP/443 bam
+    dai dai dang sau khi phu huynh vua bam chan lai trang web.
     """
     if sys.platform != "win32" and runner is None:
         return True
@@ -1188,7 +1194,21 @@ def apply_browser_doh_disable(*, runner: CommandRunner | None = None) -> bool:
                 "/f",
             ]
         )
-        ok_all = ok_all and r1.returncode == 0 and r2.returncode == 0
+        r3 = exec_fn(
+            [
+                "reg",
+                "add",
+                reg_key,
+                "/v",
+                "QuicAllowed",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "0",
+                "/f",
+            ]
+        )
+        ok_all = ok_all and r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0
     rf1 = exec_fn(
         ["reg", "add", _FIREFOX_DOH_REG_KEY, "/v", "Enabled", "/t", "REG_DWORD", "/d", "0", "/f"]
     )
@@ -1197,21 +1217,22 @@ def apply_browser_doh_disable(*, runner: CommandRunner | None = None) -> bool:
     )
     ok_all = ok_all and rf1.returncode == 0 and rf2.returncode == 0
     if ok_all:
-        LOGGER.info("[L3][agent ] Disabled browser DoH & BuiltInDnsClient policies")
+        LOGGER.info("[L3][agent ] Disabled browser DoH, BuiltInDnsClient & QUIC policies")
     return ok_all
 
 
 def restore_browser_doh_policies(*, runner: CommandRunner | None = None) -> bool:
-    """Go cac khoa Registry DoH do OGK dat khi Agent dung sach se."""
+    """Go cac khoa Registry DoH/QUIC do OGK dat khi Agent dung sach se."""
     if sys.platform != "win32" and runner is None:
         return True
     exec_fn = runner or _default_command_runner
     for reg_key in _BROWSER_DOH_REG_KEYS:
         exec_fn(["reg", "delete", reg_key, "/v", "DnsOverHttpsMode", "/f"])
         exec_fn(["reg", "delete", reg_key, "/v", "BuiltInDnsClientEnabled", "/f"])
+        exec_fn(["reg", "delete", reg_key, "/v", "QuicAllowed", "/f"])
     exec_fn(["reg", "delete", _FIREFOX_DOH_REG_KEY, "/v", "Enabled", "/f"])
     exec_fn(["reg", "delete", _FIREFOX_DOH_REG_KEY, "/v", "Locked", "/f"])
-    LOGGER.info("[L3][agent ] Restored browser DoH policies")
+    LOGGER.info("[L3][agent ] Restored browser DoH & QUIC policies")
     return True
 
 
@@ -1253,11 +1274,93 @@ def apply_dns_firewall_guard(*, runner: CommandRunner | None = None) -> bool:
     return ok_all
 
 
+def clear_temp_ip_block(*, runner: CommandRunner | None = None) -> bool:
+    """Go luat Firewall tam thoi cat socket cua ten mien vua chan lai."""
+    global _temp_ip_block_timer
+    with _temp_ip_block_lock:
+        if _temp_ip_block_timer is not None:
+            _temp_ip_block_timer.cancel()
+            _temp_ip_block_timer = None
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    exec_fn(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={_TEMP_IP_BLOCK_RULE}"])
+    return True
+
+
+def block_active_ips_temporarily(
+    ips: Sequence[str],
+    *,
+    duration_sec: float = 18.0,
+    runner: CommandRunner | None = None,
+) -> bool:
+    """Chan tam thoi (mac dinh 18s) cac IP cong khai vua phan giai cua mien moi bi chan lai.
+
+    Ly do: Khi phu huynh vua mo chan roi chan lai ngay (vd tiktok.com), trinh duyet van
+    giu socket TCP/443 dang mo va cache DNS noi bo ~15s. Chan tam cac IP nay trong 18s
+    buoc trinh duyet ngat ngay ket noi cu va phai hoi lai OGK DNS Proxy (-> NXDOMAIN),
+    sau do tu dong go luat de khong anh huong cac trang khac dung chung CDN.
+    """
+    global _temp_ip_block_timer
+    valid_ips: list[str] = []
+    seen: set[str] = set()
+    for raw in ips:
+        try:
+            addr = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            continue
+        if not addr.is_global:
+            continue
+        norm = str(addr)
+        if norm not in seen:
+            seen.add(norm)
+            valid_ips.append(norm)
+        if len(valid_ips) >= 64:
+            break
+    if not valid_ips:
+        return False
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    clear_temp_ip_block(runner=exec_fn)
+    res = exec_fn(
+        [
+            "netsh",
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            f"name={_TEMP_IP_BLOCK_RULE}",
+            "dir=out",
+            "action=block",
+            f"remoteip={','.join(valid_ips)}",
+        ]
+    )
+    if res.returncode != 0:
+        LOGGER.warning(
+            "[L3][agent ] Failed adding temporary IP cut rule: %s", res.stderr or res.stdout
+        )
+        return False
+    if duration_sec > 0 and runner is None:
+        with _temp_ip_block_lock:
+            timer = threading.Timer(duration_sec, clear_temp_ip_block)
+            timer.daemon = True
+            timer.start()
+            _temp_ip_block_timer = timer
+    LOGGER.info(
+        "[L3][agent ] Cutting active sockets to %d newly-blocked IP(s) for %.0fs",
+        len(valid_ips),
+        duration_sec,
+    )
+    return True
+
+
 def remove_dns_firewall_guard(*, runner: CommandRunner | None = None) -> bool:
     """Xoa sach cac luat Windows Firewall ``OGK-DNS-Guard-*`` khi Agent dung."""
     if sys.platform != "win32" and runner is None:
         return True
     exec_fn = runner or _default_command_runner
+    clear_temp_ip_block(runner=exec_fn)
     for name, _ in _OGK_FIREWALL_RULES:
         exec_fn(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={name}"])
     return True

@@ -221,3 +221,73 @@ test('parent policy page auto-fills set_by from logged-in parent display_name in
   assert.ok(putReq);
   assert.equal(JSON.parse(putReq.options.body).set_by, 'Bố Huy');
 });
+
+test('parent policy page supports 1-click unblock followed by immediate 1-click re-block', async () => {
+  const elements = new Map();
+  const calls = [];
+  let serverPolicy = {
+    policy_version: 2,
+    set_by: 'Bố Huy',
+    daily_quota_min: { weekday: 90, weekend: 120 },
+    domain_rules: { blocked: ['tiktok.com'], allowed: ['wikipedia.org'], blocked_categories: ['games'] },
+    app_rules: { mode: 'blocklist', items: [] },
+    exempt: ['111.gov.vn'],
+    safesearch: true,
+    schedule: schedule(),
+  };
+
+  const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
+  const context = {
+    categories, paint, buildPolicy, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
+    URLSearchParams, location: { search: '', hash: '', pathname: '/policy.html' },
+    history: { replaceState() {} },
+    document: {
+      cookie: 'csrf_token=tok-toggle', querySelector: () => null,
+      getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
+      createElement: element, createTextNode: text => text,
+    },
+    FormData: class {
+      constructor() { this.data = {}; }
+      [Symbol.iterator]() { return Object.entries(this.data)[Symbol.iterator](); }
+      getAll() { return []; }
+      has() { return false; }
+    },
+    fetch: async (path, options) => {
+      calls.push({ path, options });
+      if (path === '/auth/me') return { ok: true, status: 200, json: async () => ({ display_name: 'Bố Huy', csrf_token: 'tok-toggle' }) };
+      if (path === '/children') return { ok: true, status: 200, json: async () => ({ children: [{ child_id: 'ch_01', name: 'Tuấn' }] }) };
+      if (path === '/children/ch_01/requests') return { ok: true, status: 200, json: async () => ({ requests: [] }) };
+      if (path === '/children/ch_01/policy') {
+        if (options.method === 'PUT') {
+          const body = JSON.parse(options.body);
+          serverPolicy = { ...body, policy_version: serverPolicy.policy_version + 1 };
+        }
+        return { ok: true, status: 200, json: async () => serverPolicy };
+      }
+      if (path.endsWith('/audit')) return { ok: true, status: 200, json: async () => ({ items: [] }) };
+      return { ok: true, status: 204, json: async () => null };
+    },
+    console: { info() {} },
+  };
+  context.api = createApi({ fetcher: context.fetch, document: context.document });
+  runInNewContext(source, context);
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  // 1. Click "Mở chặn" on tiktok.com -> removed from blocked and moved into #recent-unblocked.
+  const unblockChip = elements.get('active-blocks').children[0];
+  const unblockBtn = unblockChip.children[1];
+  assert.equal(unblockBtn.textContent, 'Mở chặn');
+  await unblockBtn.listeners.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(serverPolicy.domain_rules.blocked, []);
+  assert.equal(elements.get('recent-unblocked-section').hidden, false);
+
+  // 2. Click "Chặn lại ngay" immediately -> tiktok.com returns to blocked and stays out of allowed.
+  const reblockChip = elements.get('recent-unblocked').children[0];
+  const reblockBtn = reblockChip.children[1];
+  assert.equal(reblockBtn.textContent, 'Chặn lại ngay');
+  await reblockBtn.listeners.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(serverPolicy.domain_rules.blocked, ['tiktok.com']);
+  assert.equal(serverPolicy.domain_rules.allowed.includes('tiktok.com'), false);
+});

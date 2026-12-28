@@ -57,7 +57,9 @@ from agent.platform_win import (
     apply_browser_doh_disable,
     apply_dns_firewall_guard,
     apply_local_token_acl,
+    block_active_ips_temporarily,
     clear_hosts_managed_block,
+    clear_temp_ip_block,
     configure_service_recovery,
     ensure_all_interfaces_loopback_dns,
     flush_dns_cache,
@@ -979,10 +981,21 @@ class OGKAgentCore:
         dns_pol = DNSPolicy.from_policy_dict(policy)
 
         with self._lock:
+            prev_dns_blocked = self.dns_engine.policy.blocked
             self.timekeeper.update_policy(time_pol)
             self.appctl.update_policy(app_pol)
             self.dns_engine.update_policy(dns_pol)
             self._current_policy = dict(policy)
+
+        newly_blocked = dns_pol.blocked - prev_dns_blocked
+        newly_unblocked = prev_dns_blocked - dns_pol.blocked
+        if self.config.manage_system_dns:
+            if newly_blocked:
+                stale_ips = self.dns_engine.get_recent_ips_for_domains(newly_blocked)
+                if stale_ips:
+                    block_active_ips_temporarily(stale_ips, duration_sec=18.0)
+            elif newly_unblocked:
+                clear_temp_ip_block()
 
         if persist:
             self.store.save_policy(policy)

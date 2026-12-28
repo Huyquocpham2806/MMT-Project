@@ -33,11 +33,81 @@ export function mountControls({ document, api = requestJson, search = '',
   const $ = id => document.getElementById(id);
   const childView = new URLSearchParams(search).get('view') === 'child';
   let generation = 0, busy = false;
+  let approvedUnblocks = [];
   const say = message => { $('command-status').textContent = message; log(`[L5][web] ${message}`); };
   const buttons = [];
   const rowButtons = [];
+  function renderRecentUnblocks() {
+    const box = $('recent-unblocks');
+    if (!box) return;
+    box.replaceChildren();
+    if (!approvedUnblocks.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const heading = document.createElement('p');
+    heading.className = 'quick-block-sub';
+    heading.textContent = 'Đã duyệt mở chặn gần đây — bấm để chặn lại ngay:';
+    box.append(heading);
+    const list = document.createElement('div');
+    list.className = 'active-blocks-list';
+    for (const subj of approvedUnblocks.slice(0, 8)) {
+      const chip = document.createElement('div');
+      chip.className = 'block-chip is-unblocked';
+      const label = document.createElement('span');
+      label.textContent = subj;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'danger-soft unblock-chip-btn';
+      btn.textContent = 'Chặn lại ngay';
+      btn.addEventListener('click', () => quickReblock(subj, btn));
+      chip.append(label, btn);
+      list.append(chip);
+    }
+    box.append(list);
+  }
+  async function quickReblock(subject, btn) {
+    if (childView || busy || !$('report-child').value) return;
+    const id = $('report-child').value;
+    const norm = String(subject || '').trim().toLowerCase().replace(/\.+$/, '');
+    if (!norm) return;
+    if (btn) btn.disabled = true;
+    try {
+      const pol = await api(`/children/${encodeURIComponent(id)}/policy`);
+      if (!pol || typeof pol !== 'object') throw new Error('Chưa có luật để cập nhật');
+      const next = JSON.parse(JSON.stringify(pol));
+      delete next.hmac;
+      delete next.policy_version;
+      delete next.policy_id;
+      delete next.set_at;
+      if (norm.endsWith('.exe')) {
+        next.app_rules = next.app_rules || { mode: 'blocklist', items: [] };
+        const items = Array.isArray(next.app_rules.items) ? next.app_rules.items : [];
+        if (!items.some(it => String(it?.name || '').trim().toLowerCase() === norm)) {
+          items.push({ name: norm, sha256: '', reason: 'Phụ huynh chặn lại nhanh' });
+        }
+        next.app_rules.items = items;
+      } else {
+        next.domain_rules = next.domain_rules || { blocked: [], allowed: [], blocked_categories: [] };
+        const blocked = new Set((next.domain_rules.blocked || []).map(d => String(d).trim().toLowerCase()));
+        blocked.add(norm);
+        next.domain_rules.blocked = [...blocked];
+        next.domain_rules.allowed = (next.domain_rules.allowed || []).filter(d => String(d).trim().toLowerCase() !== norm);
+      }
+      await api(`/children/${encodeURIComponent(id)}/policy`, 'PUT', next);
+      approvedUnblocks = approvedUnblocks.filter(s => s !== norm);
+      renderRecentUnblocks();
+      say(`Đã chặn lại "${norm}" ngay lập tức và đẩy xuống máy trẻ.`);
+    } catch (error) {
+      say(`Chưa chặn lại được "${norm}": ${error.message}`);
+      if (btn) btn.disabled = false;
+    }
+  }
   function clear() {
     generation++;
+    approvedUnblocks = [];
+    renderRecentUnblocks();
     $('requests').replaceChildren(); rowButtons.length = 0;
     $('request-status').textContent = '';
     $('command-status').textContent = '';
@@ -68,6 +138,11 @@ export function mountControls({ document, api = requestJson, search = '',
       const body = encode({ approved, note: note.trim() });
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Thiếu body phản hồi đã chốt');
       await api(`/requests/${encodeURIComponent(row.id)}/respond`, 'POST', body);
+      if (approved && row.kind === 'unblock' && row.subject) {
+        const norm = String(row.subject).trim().toLowerCase().replace(/\.+$/, '');
+        if (norm && !approvedUnblocks.includes(norm)) approvedUnblocks = [norm, ...approvedUnblocks];
+        renderRecentUnblocks();
+      }
       say('Server đã nhận phản hồi. Chưa xác nhận thay đổi trên máy trẻ.');
       await loadRequests();
     } catch (error) { say(`Chưa gửi được phản hồi: ${error.message}`); }
@@ -81,6 +156,14 @@ export function mountControls({ document, api = requestJson, search = '',
     try {
       const raw = await api(`/children/${encodeURIComponent(id)}/requests`);
       if (version !== generation) return;
+      const rawList = Array.isArray(raw?.requests) ? raw.requests : [];
+      for (const item of rawList) {
+        if (item?.kind === 'unblock' && item?.status === 'approved' && typeof item.subject === 'string') {
+          const norm = item.subject.trim().toLowerCase().replace(/\.+$/, '');
+          if (norm && !approvedUnblocks.includes(norm)) approvedUnblocks.push(norm);
+        }
+      }
+      renderRecentUnblocks();
       const rows = requestsView(decode(raw));
       $('request-status').textContent = rows.length ? 'Lắng nghe lời nhắn của con.' : 'Chưa có yêu cầu đang chờ.';
       for (const row of rows) {
