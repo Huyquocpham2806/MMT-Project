@@ -184,6 +184,38 @@ def _show_styled_popup(
     return popup
 
 
+def _is_own_process_foreground() -> bool:
+    """Kiem tra cua so dang nhan focus tren Windows co thuoc chinh OGK Tray khong.
+
+    Ly do: Dung ``GetForegroundWindow`` + ``GetWindowThreadProcessId`` thay vi
+    ``focus_displayof()`` de tranh cuop focus ban phim khi tre dang go tin nhan
+    (ke ca luc dung bo go tieng Viet UniKey/EVKey/Telex) tren man hinh khoa.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        import ctypes.wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.POINTER(ctypes.wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid = ctypes.wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value) == os.getpid()
+    except OSError:
+        return True
+
+
 class _LockOverlay:
     """Man hinh khoa toan man hinh co nut 'Xin them thoi gian' (giu khoa den khi bo me mo)."""
 
@@ -221,10 +253,16 @@ class _LockOverlay:
         heading = "Phụ huynh đã tạm khóa máy" if is_manual else "Đã hết giờ sử dụng máy"
 
         if self.is_active:
-            self._heading_var.set(heading)
-            self._reason_var.set(f"Lý do: {reason}")
-            self._author_var.set(f"Ai đặt luật: {set_by}")
-            self._enforce_topmost()
+            if self._heading_var.get() != heading:
+                self._heading_var.set(heading)
+            reason_txt = f"Lý do: {reason}"
+            if self._reason_var.get() != reason_txt:
+                self._reason_var.set(reason_txt)
+            author_txt = f"Ai đặt luật: {set_by}"
+            if self._author_var.get() != author_txt:
+                self._author_var.set(author_txt)
+            # Tuyet doi khong goi lift/focus_force moi nhip poll 0.4s khi man hinh khoa
+            # da dang hien, tranh lam do/mat con tro luc tre dang go loi nhan.
             return
 
         win = tk.Toplevel(self._root)
@@ -354,6 +392,7 @@ class _LockOverlay:
         def _pick(text_val: str) -> None:
             note_box.delete("1.0", "end")
             note_box.insert("1.0", text_val)
+            note_box.focus_set()
 
         for preset in (
             "Em đang làm bài tập, xin thêm 15 phút ạ",
@@ -378,16 +417,6 @@ class _LockOverlay:
 
         note_box.pack(fill="x", pady=(2, 10))
         self._note_box = note_box
-
-        def _focus_note(_event: Any = None) -> None:
-            try:
-                win.focus_force()
-                note_box.focus_set()
-            except Exception:  # noqa: BLE001
-                LOGGER.debug("[L3][agent] Focus note skipped")
-
-        note_box.bind("<Button-1>", _focus_note)
-        win.bind("<Map>", _focus_note)
 
         self._status_var = tk.StringVar(value="")
         self._status_lbl = tk.Label(
@@ -436,14 +465,19 @@ class _LockOverlay:
         self._win = win
         self._active = True
         self._pending = False
-        try:
-            win.deiconify()
-            win.lift()
-            win.focus_force()
-            note_box.focus_set()
-        except Exception:  # noqa: BLE001
-            LOGGER.debug("[L3][agent] Initial lock overlay focus skipped")
-        self._schedule_keep_top()
+
+        def _initial_focus() -> None:
+            if not self.is_active:
+                return
+            try:
+                win.lift()
+                win.focus_force()
+                note_box.focus_set()
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("[L3][agent] Initial lock overlay focus skipped")
+
+        win.after(150, _initial_focus)
+        win.after(2000, self._schedule_keep_top)
 
     def _submit_request(self) -> None:
         if self._pending or not self.is_active:
@@ -492,16 +526,14 @@ class _LockOverlay:
     def _enforce_topmost(self) -> None:
         if not self.is_active:
             return
+        # Neu cua so dang nhan focus da thuoc chinh OGK Tray (tre dang go trong o loi nhan
+        # hoac dang xem cua so minh bach), KHONG can thiep de ban phim & bo go tieng Viet muot 100%.
+        if _is_own_process_foreground():
+            return
         try:
-            # Chi keo cua so khoa len tren khi nguoi dung co gang Alt-Tab sang app khac
-            # (focus_displayof() is None). TUYET DOI khong goi deiconify/fullscreen lap lai
-            # khi tre dang nhap ban phim trong o loi nhan, tranh cuop focus cua tk.Text.
-            if self._win.focus_displayof() is None:
-                self._win.attributes("-topmost", True)
-                self._win.lift()
-                self._win.focus_force()
-                if self._note_box is not None:
-                    self._note_box.focus_set()
+            self._win.attributes("-topmost", True)
+            self._win.lift()
+            self._win.focus_force()
         except Exception:  # noqa: BLE001
             LOGGER.debug("[L3][agent] Lock overlay lift skipped")
 
@@ -509,7 +541,7 @@ class _LockOverlay:
         if not self.is_active:
             return
         self._enforce_topmost()
-        self._win.after(1200, self._schedule_keep_top)
+        self._win.after(2000, self._schedule_keep_top)
 
     def hide(self) -> None:
         self._active = False
@@ -895,11 +927,21 @@ def show_session(icon: TrayIcon) -> None:
             label, notices, should_lock = countdown.update(status)
             rem_min = float(status.get("remaining_min", 0))
             if state_val == "locked":
-                hero_text.set("Đang tạm khóa")
-                hero_label.configure(fg=_THEME["danger_fg"])
-                sub_text.set("Nhờ bố mẹ bấm Mở khóa hoặc +15 phút trên trang quản lý.")
+                if not lock_overlay.is_active:
+                    hero_text.set("Đang tạm khóa")
+                    hero_label.configure(fg=_THEME["danger_fg"])
+                    sub_text.set("Nhờ bố mẹ bấm Mở khóa hoặc +15 phút trên trang quản lý.")
+                    if active_block_popup is not None:
+                        try:
+                            if active_block_popup.winfo_exists():
+                                active_block_popup.destroy()
+                        except Exception:  # noqa: BLE001
+                            LOGGER.debug("[L3][agent] Close block popup before lock skipped")
+                        active_block_popup = None
                 if status.get("lock_mode", "overlay") != "os":
                     lock_overlay.show(block)
+                    root.after(100, tick)
+                    return
             else:
                 if lock_overlay.is_active:
                     lock_overlay.hide()
