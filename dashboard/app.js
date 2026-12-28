@@ -272,7 +272,7 @@ async function loadFamilyOverview() {
     const realUsedMin = primaryDev && typeof primaryDev.used_sec_today === "number"
       ? primaryDev.used_sec_today / 60
       : Number(reportData?.total_min || 0);
-    const displayMin = range === "day" ? Math.max(realUsedMin, Number(reportData?.total_min || 0)) : Number(reportData?.total_min || 0);
+    const displayMin = Math.max(realUsedMin, Number(reportData?.total_min || 0));
     ui["kpi-time"].textContent = `${displayMin.toFixed(1)} phút`;
 
     if (polData?.daily_quota_min) {
@@ -306,8 +306,15 @@ async function loadFamilyOverview() {
     const buckets = Array.isArray(reportData?.by_day) ? reportData.by_day : [];
     const ChartCtor = typeof Chart === "function" ? Chart : null;
     if (ChartCtor && ui["family-usage-chart"]) {
-      const labels = buckets.length ? buckets.map((b) => b.date) : ["Hôm nay"];
-      const values = buckets.length ? buckets.map((b) => Number(b.minutes || 0)) : [Number(realUsedMin.toFixed(1))];
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const labels = buckets.length ? buckets.map((b) => b.date) : [todayKey];
+      const values = buckets.length
+        ? buckets.map((b) => (
+          b.date === todayKey
+            ? Math.max(Number(b.minutes || 0), Number(realUsedMin.toFixed(1)))
+            : Number(b.minutes || 0)
+        ))
+        : [Number(realUsedMin.toFixed(1))];
       familyChart = new ChartCtor(ui["family-usage-chart"], {
         type: "bar",
         data: {
@@ -328,7 +335,7 @@ async function loadFamilyOverview() {
       if (ui["family-chart-note"]) {
         ui["family-chart-note"].textContent = range === "day"
           ? `Thời gian đo trực tiếp trên thiết bị hôm nay: ${realUsedMin.toFixed(1)} phút.`
-          : `Tổng thời gian 7 ngày gần nhất: ${Number(reportData?.total_min || 0).toFixed(1)} phút.`;
+          : `Tổng thời gian 7 ngày gần nhất: ${displayMin.toFixed(1)} phút (hôm nay: ${realUsedMin.toFixed(1)} phút).`;
       }
     }
   } catch {

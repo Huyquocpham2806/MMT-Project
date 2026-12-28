@@ -167,7 +167,8 @@ def ingest_events(
 
 def _aggregate_reports(db: Session, child_id: str, days: int) -> dict:
     """Aggregate usage duration, top 10 apps/domains, and block counts."""
-    cutoff = utc_now() - timedelta(days=days)
+    now = utc_now()
+    cutoff = now - timedelta(days=days)
     rows = (
         db.query(EventRecord)
         .filter(EventRecord.child_id == child_id, EventRecord.ts >= cutoff)
@@ -190,6 +191,28 @@ def _aggregate_reports(db: Session, child_id: str, days: int) -> dict:
             domain_hits[r.subject] += 1
         elif r.type in ("blocked_app", "blocked_domain"):
             blocked_count += 1
+
+    # Dong bo tong thoi luong hom nay voi bo dem thoi gian thuc (used_sec_today) tren thiet bi
+    # dang hoat dong de tranh so lieu Bao cao/Bieu do thap hon trang Gia dinh.
+    today_key = now.strftime("%Y-%m-%d")
+    active_devices = (
+        db.query(Device)
+        .filter(
+            Device.child_id == child_id,
+            Device.revoked.is_(False),
+            Device.used_sec_today > 0,
+            Device.last_seen_at.is_not(None),
+        )
+        .all()
+    )
+    live_today_sec = sum(
+        int(d.used_sec_today)
+        for d in active_devices
+        if d.last_seen_at is not None and d.last_seen_at.strftime("%Y-%m-%d") == today_key
+    )
+    if live_today_sec > by_day[today_key]:
+        total_sec += live_today_sec - by_day[today_key]
+        by_day[today_key] = live_today_sec
 
     return {
         "total_min": round(total_sec / 60, 1),
