@@ -1434,7 +1434,9 @@ def is_tray_process_running(
                 )
                 if parent == prog_ogk or parent.startswith(prog_ogk + os.sep):
                     return True
-            if name in ("python.exe", "pythonw.exe", "python", "python3"):
+            if name in ("python.exe", "pythonw.exe", "python", "python3", "py.exe") or (
+                name.startswith(("python3", "pythonw3")) and name.endswith(".exe")
+            ):
                 cmdline = info.get("cmdline") or []
                 if isinstance(cmdline, (list, tuple)):
                     tokens = [str(part).strip().lower() for part in cmdline]

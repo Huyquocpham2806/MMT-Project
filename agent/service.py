@@ -1924,24 +1924,42 @@ def main(argv: list[str] | None = None) -> int:
             pinned_cert_sha256=pinned_sha256,
         )
         local_token = load_or_create_local_token(data_dir)
+        tray_proc_lock = threading.Lock()
+        tray_proc_box: list[subprocess.Popen[Any] | None] = [None]
 
         def _launch_dev_tray() -> bool:
-            """Tu khoi chay giao dien Tray UI trong cung phien desktop o che do --dev."""
+            """Tu khoi chay duy nhat 1 giao dien Tray UI trong cung phien desktop (--dev)."""
             if sys.platform != "win32":
                 return False
-            try:
-                env = os.environ.copy()
-                env["OGK_LOCAL_TOKEN"] = local_token
-                subprocess.Popen(
-                    [sys.executable, "-m", "agent.tray"],
-                    env=env,
-                    close_fds=True,
-                )
-                LOGGER.info("[L0][agent ] Auto-launched Tray UI in dev session")
-                return True
-            except OSError as exc:
-                LOGGER.warning("[L0][agent ] Could not auto-launch Tray UI: %s", exc)
-                return False
+            with tray_proc_lock:
+                existing = tray_proc_box[0]
+                if existing is not None and existing.poll() is None:
+                    return True
+                if is_tray_process_running():
+                    return True
+                try:
+                    env = os.environ.copy()
+                    env["OGK_LOCAL_TOKEN"] = local_token
+                    tray_proc_box[0] = subprocess.Popen(
+                        [sys.executable, "-m", "agent.tray"],
+                        env=env,
+                        close_fds=True,
+                    )
+                    LOGGER.info("[L0][agent ] Auto-launched Tray UI in dev session")
+                    return True
+                except OSError as exc:
+                    LOGGER.warning("[L0][agent ] Could not auto-launch Tray UI: %s", exc)
+                    return False
+
+        def _stop_dev_tray() -> None:
+            with tray_proc_lock:
+                proc = tray_proc_box[0]
+                tray_proc_box[0] = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
 
         core = OGKAgentCore(
             AgentConfig(
@@ -1961,19 +1979,22 @@ def main(argv: list[str] | None = None) -> int:
             sync_client=sync_client,
             launch_tray_fn=_launch_dev_tray if not parsed.no_tray_check else None,
         )
+
+        def _shutdown_dev() -> None:
+            core.stop()
+            _stop_dev_tray()
+
         core.start()
         # Giu tham chieu callback de ctypes khong GC trong luc PowerShell dang chay;
-        # khi nguoi dung bam nut X dong cua so, DNS/Firewall se tu dong duoc tra ve mac dinh.
-        _close_handler_ref = install_windows_close_handler(core.stop)
-        if not parsed.no_tray_check and sys.platform == "win32" and not is_tray_process_running():
-            _launch_dev_tray()
+        # khi nguoi dung bam nut X dong cua so, DNS/Firewall va Tray UI se tu don sach.
+        _close_handler_ref = install_windows_close_handler(_shutdown_dev)
         try:
             while not core.wait_until_stopped(timeout=0.5):
                 pass
         except KeyboardInterrupt:
             pass
         finally:
-            core.stop()
+            _shutdown_dev()
             _ = _close_handler_ref
         return 0
 

@@ -2,7 +2,7 @@
 
 from unittest.mock import Mock, patch
 
-from agent.tray.__main__ import on_ready
+from agent.tray.__main__ import on_ready, run
 
 
 def test_invisible_tray_stops_without_showing_notice() -> None:
@@ -19,3 +19,8 @@ def test_visible_tray_shows_notice() -> None:
         on_ready(icon)
     icon.stop.assert_not_called()
     thread.return_value.start.assert_called_once_with()
+
+
+def test_run_skips_duplicate_window_when_single_instance_lock_busy() -> None:
+    with patch("agent.tray.__main__._acquire_single_instance_lock", return_value=None):
+        run()

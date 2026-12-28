@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -1013,8 +1014,56 @@ def on_ready(icon: TrayIcon) -> None:
     threading.Thread(target=session, daemon=True).start()
 
 
+def _acquire_single_instance_lock() -> Any:
+    """Dam bao chi co duy nhat 1 cua so OGK Tray chay cung luc tren Windows.
+
+    Dung Windows Named Mutex ``Local\\OGK_Tray_SingleInstance_Mutex``: neu da co
+    phien ban OGK Tray khac dang chay (ERROR_ALREADY_EXISTS = 183), dong handle va
+    tra ve ``None`` de tien trinh thu hai thoat em ai, tranh mo 2-3 cua so chong nhau.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        import ctypes.wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.wintypes.BOOL,
+            ctypes.wintypes.LPCWSTR,
+        ]
+        kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+
+        handle = kernel32.CreateMutexW(None, False, "Local\\OGK_Tray_SingleInstance_Mutex")
+        if not handle:
+            return True
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return None
+        return (kernel32, handle)
+    except OSError:
+        return True
+
+
+def _release_single_instance_lock(lock_handle: Any) -> None:
+    if isinstance(lock_handle, tuple) and len(lock_handle) == 2:
+        kernel32, handle = lock_handle
+        try:
+            kernel32.CloseHandle(handle)
+        except OSError:
+            pass
+
+
 def run() -> None:
     """Start the visible icon; stop the agent UI if the icon cannot appear."""
+    lock_handle = _acquire_single_instance_lock()
+    if lock_handle is None:
+        LOGGER.info("[L0][agent] Another OGK Tray instance is already running; skipping duplicate")
+        return
+
     import tkinter  # noqa: F401 - fail before starting if the notice cannot be shown
 
     import pystray
@@ -1052,6 +1101,8 @@ def run() -> None:
     except Exception:
         LOGGER.exception("[L0][agent] Tray icon failed; stopping")
         raise
+    finally:
+        _release_single_instance_lock(lock_handle)
 
 
 if __name__ == "__main__":
