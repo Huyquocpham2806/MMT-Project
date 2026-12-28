@@ -364,6 +364,13 @@ class LocalAgentStore:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM event_queue")
 
+    def clear_all_state(self) -> None:
+        """Xoa sach Policy cache, hang doi su kien va bo dem gio khi ghep doi moi / reset."""
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM event_queue")
+            conn.execute("DELETE FROM cached_policy")
+            conn.execute("DELETE FROM runtime_state")
+
     def save_runtime_state(self, state: dict[str, Any]) -> None:
         """Luu trang thai bo dem gio & moc UTC tin cay chong reset quota khi khoi dong lai may."""
         now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -842,11 +849,21 @@ class OGKAgentCore:
         self._threads: list[threading.Thread] = []
 
         # Khoi phuc thoi luong da dung trong ngay & moc UTC cao nhat (chong reboot/lui BIOS clock).
+        # Chi khoi phuc neu trang thai thuoc dung ``device_id`` hien tai (khong ke thua so phut
+        # cua lan ghep doi cu sau khi phu huynh go thiet bi va ghep lai tu dau).
         saved_state = self.store.load_runtime_state()
         if saved_state is not None:
-            rollback_event = self.timekeeper.restore_state(saved_state)
-            if rollback_event is not None:
-                self._record_event(rollback_event)
+            saved_dev_id = str(saved_state.get("device_id") or "").strip()
+            if saved_dev_id and saved_dev_id != self.device_id:
+                LOGGER.info(
+                    "[L1][agent ] Ignoring runtime_state from previous device %s (current=%s)",
+                    saved_dev_id,
+                    self.device_id,
+                )
+            else:
+                rollback_event = self.timekeeper.restore_state(saved_state)
+                if rollback_event is not None:
+                    self._record_event(rollback_event)
 
     def _load_initial_policy(self, default_child_id: str) -> dict[str, Any]:
         """Nap Policy da luu trong cache SQLite khi khoi dong offline (L2)."""
@@ -1137,6 +1154,7 @@ class OGKAgentCore:
         """Luu trang thai bo dem gio hien tai xuong SQLite WAL cuc bo."""
         with self._lock:
             snapshot = self.timekeeper.export_state()
+            snapshot["device_id"] = self.device_id
         self.store.save_runtime_state(snapshot)
 
     # ------------------------------------------------------------------
@@ -1694,6 +1712,7 @@ def reset_local_agent(
             import psutil
 
             my_pid = os.getpid()
+            targets_procs: list[Any] = []
             for proc in psutil.process_iter(["pid", "cmdline"]):
                 try:
                     pid = int(proc.info.get("pid") or 0)
@@ -1702,11 +1721,19 @@ def reset_local_agent(
                     cmdline = " ".join(proc.info.get("cmdline") or []).lower()
                     if "agent.tray" in cmdline or "agent.service" in cmdline:
                         proc.terminate()
+                        targets_procs.append(proc)
                         stopped_pids.append(pid)
                 except (psutil.Error, OSError):
                     continue
-            if stopped_pids:
-                time.sleep(0.5)
+            if targets_procs:
+                _gone, alive = psutil.wait_procs(targets_procs, timeout=2.0)
+                for proc in alive:
+                    try:
+                        proc.kill()
+                    except (psutil.Error, OSError):
+                        pass
+                if alive:
+                    psutil.wait_procs(alive, timeout=1.0)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("[L0][agent ] Could not terminate existing OGK processes: %s", exc)
 
@@ -1721,11 +1748,25 @@ def reset_local_agent(
 
     removed_data_dir = False
     if data_dir.exists():
-        try:
-            shutil.rmtree(data_dir)
-            removed_data_dir = True
-        except OSError as exc:
-            LOGGER.warning("[L0][agent ] Could not remove %s cleanly: %s", data_dir, exc)
+        # Thu xoa thu muc toi da 3 lan (doi Windows nha file handle SQLite sau khi tat process).
+        for attempt in range(3):
+            try:
+                shutil.rmtree(data_dir)
+                removed_data_dir = True
+                break
+            except OSError as exc:
+                if attempt < 2:
+                    time.sleep(0.35)
+                else:
+                    LOGGER.warning("[L0][agent ] Could not remove %s cleanly: %s", data_dir, exc)
+        # Du phong neu 1 tep van bi giu handle: xoa sach bang du lieu ben trong agent_cache.db.
+        if not removed_data_dir:
+            cache_db = data_dir / "agent_cache.db"
+            if cache_db.exists():
+                try:
+                    LocalAgentStore(cache_db).clear_all_state()
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.warning("[L0][agent ] Could not clear agent_cache.db tables: %s", exc)
 
     LOGGER.info(
         "[L0][agent ] Reset completed (stopped=%d, interfaces=%d, removed_data_dir=%s, path=%s)",
@@ -1963,6 +2004,14 @@ def main(argv: list[str] | None = None) -> int:
             fingerprint=get_device_fingerprint(),
             hostname=socket.gethostname(),
         )
+        # Xoa sach cache/runtime_state (used_sec_today, policy cu) cua lan ghep doi truoc
+        # de thiet bi moi bat dau tu 0 phut sach se.
+        cache_db = data_dir / "agent_cache.db"
+        if cache_db.exists():
+            try:
+                LocalAgentStore(cache_db).clear_all_state()
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("[L1][agent ] Could not clear previous agent_cache.db: %s", exc)
         if is_current_process_admin():
             apply_admin_only_acl(data_dir)
         return 0

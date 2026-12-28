@@ -656,3 +656,34 @@ def test_block_seq_repeats_after_cooldown_and_reset_cli_cleans_data_dir(tmp_path
     (reset_dir / "local_ipc.token").write_text("tok", encoding="utf-8")
     assert agent_main(["--reset", "--data-dir", str(reset_dir)]) == 0
     assert not reset_dir.exists()
+
+    # Ghep doi thiet bi MOI (dev_new) KHONG duoc ke thua used_sec_today (80 phut) tu dev_old!
+    re_enroll_dir = tmp_path / "re_enroll_fresh"
+    core_old = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_old_80m",
+            data_dir=re_enroll_dir,
+            local_token="tok-old-12345678",
+            enable_ipc=False,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        monotonic_fn=lambda: mono[0],
+    )
+    core_old.timekeeper._used_sec_today = 4800.0  # 80 phut cu
+    core_old.persist_runtime_state()
+    core_old.stop()
+
+    core_new = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_new_fresh",
+            data_dir=re_enroll_dir,
+            local_token="tok-new-12345678",
+            enable_ipc=False,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        monotonic_fn=lambda: mono[0],
+    )
+    assert core_new.timekeeper.used_sec_today == 0
+    core_new.stop()
