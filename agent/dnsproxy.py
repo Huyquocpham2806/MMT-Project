@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from dnslib import CNAME, QTYPE, RCODE, RR, DNSRecord
+from dnslib import CNAME, QTYPE, RCODE, RR, SOA, DNSRecord
 
 from agent.timekeeper import VALID_EVENT_TYPES
 
@@ -306,21 +306,32 @@ class DNSPolicy:
             for item in (domain_rules.get("blocked") or [])
             if (dom := normalize_domain(str(item)))
         }
-        allowed = frozenset(
+        raw_allowed = {
             dom
             for item in (domain_rules.get("allowed") or [])
             if (dom := normalize_domain(str(item)))
-        )
+        }
         policy_exempt = frozenset(
             dom for item in (raw.get("exempt") or []) if (dom := normalize_domain(str(item)))
         )
         # Luon hop voi danh sach mien chan vinh vien NT6 de khong policy nao xoa duoc.
         exempt = PERMANENT_EXEMPT_DOMAINS | policy_exempt
 
+        # Neu ten mien chinh duoc phep rieng (vd mo chan tiktok.com), cho phep luon cac
+        # ten mien CDN/dong hanh (tru khi bi chan rieng) de trang khong bi treo trang tinh.
+        expanded_allowed = set(raw_allowed)
+        for dom in list(raw_allowed):
+            for alias in DOMAIN_COMPANION_ALIASES.get(dom, ()):
+                if alias not in raw_blocked:
+                    expanded_allowed.add(alias)
+        allowed = frozenset(expanded_allowed)
+
         # Tu dong mo rong cac ten mien dong hanh (vd chan tiktok.com -> chan tiktokv.com,
         # tiktokcdn.com; chan facebook.com -> chan fb.com, fbcdn.net) tru mien duoc phep/mien chan.
         expanded_blocked = set(raw_blocked)
         for dom in list(raw_blocked):
+            if dom in allowed or dom in exempt:
+                continue
             for alias in DOMAIN_COMPANION_ALIASES.get(dom, ()):
                 if alias not in allowed and alias not in exempt:
                     expanded_blocked.add(alias)
@@ -668,6 +679,16 @@ class DNSFilterEngine:
             reply = request.reply()
             reply.header.ra = 1
             reply.header.rcode = RCODE.NXDOMAIN
+            # Gan SOA negative TTL 5s de khi phu huynh bam Mo chan, Windows/Chrome khong giu
+            # cache NXDOMAIN cu hang chuc phut gay treo/khong mo lai duoc trang web.
+            reply.add_auth(
+                RR(
+                    request.q.qname,
+                    QTYPE.SOA,
+                    rdata=SOA("ns.ogk.local.", "parent.ogk.local.", (1, 60, 15, 300, 5)),
+                    ttl=5,
+                )
+            )
 
             subject_2ld = extract_second_level_domain(qname) or qname
             block_info = {
@@ -712,6 +733,16 @@ class DNSFilterEngine:
                             blocked_reply = request.reply()
                             blocked_reply.header.ra = 1
                             blocked_reply.header.rcode = RCODE.NXDOMAIN
+                            blocked_reply.add_auth(
+                                RR(
+                                    request.q.qname,
+                                    QTYPE.SOA,
+                                    rdata=SOA(
+                                        "ns.ogk.local.", "parent.ogk.local.", (1, 60, 15, 300, 5)
+                                    ),
+                                    ttl=5,
+                                )
+                            )
                             subject_2ld = extract_second_level_domain(cname_target) or qname
                             block_info = {
                                 "subject": subject_2ld,
@@ -883,9 +914,11 @@ class DNSProxyServer:
         self._server: _PooledDNSUDPServer | None = None
         self._ipv6_server: _PooledDNSUDPServer | None = None
         self._tcp_server: _PooledDNSTCPServer | None = None
+        self._ipv6_tcp_server: _PooledDNSTCPServer | None = None
         self._thread: threading.Thread | None = None
         self._ipv6_thread: threading.Thread | None = None
         self._tcp_thread: threading.Thread | None = None
+        self._ipv6_tcp_thread: threading.Thread | None = None
 
     @property
     def bound_port(self) -> int:
@@ -946,6 +979,23 @@ class DNSProxyServer:
                 daemon=True,
             )
             self._tcp_thread.start()
+            if self.listen_host == "127.0.0.1" and socket.has_ipv6:
+                try:
+                    self._ipv6_tcp_server = _PooledDNSTCPServer(
+                        ("::1", self.bound_port),
+                        self.engine,
+                        max_workers=max(8, self.max_workers // 2),
+                    )
+                    self._ipv6_tcp_thread = threading.Thread(
+                        target=self._ipv6_tcp_server.serve_forever,
+                        kwargs={"poll_interval": 0.2},
+                        name="ogk-dnsproxy-tcp6",
+                        daemon=True,
+                    )
+                    self._ipv6_tcp_thread.start()
+                except OSError:
+                    self._ipv6_tcp_server = None
+                    self._ipv6_tcp_thread = None
         LOGGER.info(
             "[L1][agent ] DNS Proxy listening on %s:%d (udp=True, tcp=%s, upstream=%s:%d)",
             self.listen_host,
@@ -969,6 +1019,10 @@ class DNSProxyServer:
             self._tcp_server.shutdown()
             self._tcp_server.server_close()
             self._tcp_server = None
+        if self._ipv6_tcp_server is not None:
+            self._ipv6_tcp_server.shutdown()
+            self._ipv6_tcp_server.server_close()
+            self._ipv6_tcp_server = None
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
@@ -978,6 +1032,9 @@ class DNSProxyServer:
         if self._tcp_thread is not None:
             self._tcp_thread.join(timeout=3.0)
             self._tcp_thread = None
+        if self._ipv6_tcp_thread is not None:
+            self._ipv6_tcp_thread.join(timeout=3.0)
+            self._ipv6_tcp_thread = None
         LOGGER.info("[L1][agent ] DNS Proxy stopped")
 
     def __enter__(self) -> Self:

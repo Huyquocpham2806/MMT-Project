@@ -477,12 +477,14 @@ class AppController:
         *,
         hash_cache: FileHashCache | None = None,
         process_iter_fn: Callable[[Sequence[str]], Iterable[Any]] = psutil.process_iter,
+        foreground_pid_fn: Callable[[], int | None] | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
         wall_clock_fn: Callable[[], datetime] | None = None,
         own_pids: set[int] | None = None,
         terminate_timeout_sec: float = 1.5,
     ) -> None:
         self.device_id = device_id
+        self._foreground_pid_fn = foreground_pid_fn
         self.hash_cache = hash_cache or FileHashCache()
         self._process_iter_fn = process_iter_fn
         self._monotonic_fn = monotonic_fn
@@ -703,11 +705,26 @@ class AppController:
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             return True
 
-    def scan_once(self) -> AppScanResult:
-        """Quet danh sach tien trinh hien tai, chan app vi pham va ghi app_start/app_stop."""
+    def scan_once(self, *, track_usage: bool = True) -> AppScanResult:
+        """Quet danh sach tien trinh hien tai, chan app vi pham va ghi app_start/app_stop.
+
+        - Chan ung dung (``evaluate_process``) LUON quet toan bo tien trinh dang chay
+          de tre khong the an app cam xuong nen.
+        - Ghi nhan thoi luong (``app_start``/``app_stop``): neu co ``foreground_pid_fn``
+          (tren Windows), CHI tinh dung 1 ung dung dang hien tren man hinh chinh, khong
+          tinh tien trinh chay ngam de tranh cong oan thoi gian cho tre.
+        """
         now_mono = self._monotonic_fn()
         with self._lock:
             policy = self._policy
+
+        fg_pid: int | None = None
+        use_foreground_only = self._foreground_pid_fn is not None
+        if track_usage and use_foreground_only and self._foreground_pid_fn is not None:
+            try:
+                fg_pid = self._foreground_pid_fn()
+            except OSError:
+                fg_pid = None
 
         events: list[dict[str, Any]] = []
         blocked_records: list[dict[str, str]] = []
@@ -748,7 +765,12 @@ class AppController:
                         policy.set_by,
                         reason,
                     )
-            elif app_name and app_name not in BACKGROUND_TELEMETRY_IGNORE_NAMES:
+            elif (
+                track_usage
+                and app_name
+                and app_name not in BACKGROUND_TELEMETRY_IGNORE_NAMES
+                and (not use_foreground_only or (fg_pid is not None and pid == fg_pid))
+            ):
                 running_allowed_apps.add(app_name)
 
         with self._lock:

@@ -448,3 +448,59 @@ def test_background_os_noise_skipped_from_telemetry_but_still_enforced_if_blocke
     started = [ev["subject"] for ev in res.events if ev["type"] == "app_start"]
     assert started == ["chrome.exe"]
     assert any(ev["type"] == "blocked_app" and ev["subject"] == "dllhost.exe" for ev in res.events)
+
+
+def test_foreground_only_tracking_ignores_background_daemons_while_still_blocking_background_apps() -> (
+    None
+):
+    """Chi tinh thoi luong cho dung 1 app hien tren man hinh chinh; app bi chan o nen van bi tat."""
+    mono = [200.0]
+    fg_pid: list[int | None] = [8003]
+
+    p_amd = FakeProcess(pid=8001, name="amdfendrsr.exe")
+    p_zalo_bg = FakeProcess(pid=8002, name="zaloattest.exe")
+    p_chrome = FakeProcess(pid=8003, name="chrome.exe")
+    p_word = FakeProcess(pid=8004, name="winword.exe")
+    p_game_bg = FakeProcess(pid=8005, name="game.exe")
+    procs = [p_amd, p_zalo_bg, p_chrome, p_word, p_game_bg]
+
+    ctl = AppController(
+        device_id="dev_01",
+        policy=_make_policy(
+            app_rules={
+                "mode": "blocklist",
+                "items": [{"name": "game.exe", "sha256": "", "reason": "Không chơi game giờ học"}],
+            }
+        ),
+        process_iter_fn=lambda _attrs: list(procs),
+        foreground_pid_fn=lambda: fg_pid[0],
+        monotonic_fn=lambda: mono[0],
+        wall_clock_fn=lambda: datetime(2026, 12, 28, 8, 0, 0, tzinfo=UTC),
+        own_pids={0, 4},
+    )
+
+    # 1. Chi chrome.exe dang o cua so chinh -> chi chrome.exe co app_start; game.exe o nen van bi chan.
+    r1 = ctl.scan_once(track_usage=True)
+    assert p_game_bg.terminated is True
+    assert [ev["subject"] for ev in r1.events if ev["type"] == "app_start"] == ["chrome.exe"]
+    assert any(ev["type"] == "blocked_app" and ev["subject"] == "game.exe" for ev in r1.events)
+    _assert_valid_events(r1.events)
+
+    # 2. Sau 30s chuyen cua so sang winword.exe -> chrome.exe chot 30s, winword.exe bat dau dem.
+    procs.remove(p_game_bg)
+    mono[0] += 30.0
+    fg_pid[0] = 8004
+    r2 = ctl.scan_once(track_usage=True)
+    assert {(e["type"], e["subject"], e["duration_sec"]) for e in r2.events} == {
+        ("app_stop", "chrome.exe", 30),
+        ("app_start", "winword.exe", 0),
+    }
+    _assert_valid_events(r2.events)
+
+    # 3. Khi khoa man hinh / nghi (track_usage=False) -> chot winword.exe 20s va dung dem.
+    mono[0] += 20.0
+    r3 = ctl.scan_once(track_usage=False)
+    assert [(e["type"], e["subject"], e["duration_sec"]) for e in r3.events] == [
+        ("app_stop", "winword.exe", 20),
+    ]
+    _assert_valid_events(r3.events)

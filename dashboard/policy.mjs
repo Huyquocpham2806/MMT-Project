@@ -6,7 +6,7 @@ const $ = id => document.getElementById(id);
 const childView = new URLSearchParams(location.search).get('view') === 'child';
 const days = ['Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy', 'Chủ nhật'];
 let schedule = Array.from({ length: 7 }, () => Array(48).fill(1));
-let generation = 0, drawing = null, loadedPolicy = null;
+let generation = 0, drawing = null, loadedPolicy = null, currentParentName = '';
 const say = message => { $('status').textContent = message; console.info(`[L2][web] ${message}`); };
 
 // Security (F-13): in childView, use a strict GET-only /child-view/ client with credentials:'omit'
@@ -95,6 +95,13 @@ async function loadAudit() {
     $('audit').textContent = `Không tải được nhật ký: ${error.message}`;
   }
 }
+function applyParentAuthorToForm() {
+  const form = $('policy-form');
+  if (typeof form?.querySelector !== 'function') return;
+  const field = form.querySelector('[name="set_by"]');
+  if (field && currentParentName) field.value = currentParentName;
+}
+
 function applyLoadedPolicyToForm(pol) {
   loadedPolicy = pol;
   const form = $('policy-form');
@@ -104,7 +111,7 @@ function applyLoadedPolicyToForm(pol) {
     const field = form.querySelector(`[name="${name}"]`);
     if (field) field.value = val ?? '';
   };
-  setVal('set_by', pol.set_by || '');
+  setVal('set_by', currentParentName || pol.set_by || '');
   setVal('weekday', String(pol.daily_quota_min?.weekday ?? 90));
   setVal('weekend', String(pol.daily_quota_min?.weekend ?? 120));
 
@@ -186,6 +193,7 @@ async function quickUnblockItem({ kind, target }) {
   delete next.policy_version;
   delete next.policy_id;
   delete next.set_at;
+  if (currentParentName) next.set_by = currentParentName;
 
   if (kind === 'domain') {
     const norm = String(target).trim().toLowerCase();
@@ -224,7 +232,7 @@ async function loadCurrentPolicy() {
 $('audit-refresh').addEventListener('click', loadAudit);
 $('child').addEventListener('change', () => {
   if (childView) return;
-  generation++; $('policy-form').reset(); schedule = Array.from({ length: 7 }, () => Array(48).fill(1));
+  generation++; $('policy-form').reset(); applyParentAuthorToForm(); schedule = Array.from({ length: 7 }, () => Array(48).fill(1));
   renderSchedule(); loadCurrentPolicy(); loadAudit();
 });
 $('policy-form').addEventListener('submit', async e => {
@@ -234,6 +242,8 @@ $('policy-form').addEventListener('submit', async e => {
   $('save').disabled = true; $('child').disabled = true;
   try {
     const data = new FormData(e.currentTarget), values = Object.fromEntries(data);
+    if (currentParentName) values.set_by = currentParentName;
+    else if (!String(values.set_by || '').trim()) values.set_by = 'Phụ huynh';
     values.child_id = $('child').value; values.categories = data.getAll('category'); values.safesearch = data.has('safesearch');
     const payload = buildPolicy(values, schedule);
     const saved = await activeApi(`/children/${encodeURIComponent(values.child_id)}/policy`, 'PUT', payload);
@@ -289,6 +299,17 @@ async function start() {
     }
   } else {
     if (typeof activeApi.syncCsrf === 'function') await activeApi.syncCsrf();
+    try {
+      const me = await activeApi('/auth/me');
+      if (me && typeof me === 'object') {
+        const display = String(me.display_name || '').trim();
+        const emailPrefix = String(me.email || '').split('@')[0].trim();
+        currentParentName = display || emailPrefix;
+        applyParentAuthorToForm();
+      }
+    } catch {
+      // Ignore if mock test does not return /auth/me profile.
+    }
     const children = decodeChildren(await activeApi('/children'));
     if (!children.length) throw new Error('Hãy tạo hồ sơ trẻ ở trang Gia đình trước.');
     for (const child of children) {

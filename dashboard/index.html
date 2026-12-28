@@ -4,10 +4,10 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>OGK · Đồng hành cùng gia đình</title>
-    <link rel="stylesheet" href="styles.css?v=20261228c">
+    <link rel="stylesheet" href="styles.css?v=20261228d">
     <script src="vendor/chart.umd.min.js" defer></script>
-    <script src="ping.js?v=20261228c" defer></script>
-    <script src="app.js?v=20261228c" defer></script>
+    <script src="ping.js?v=20261228d" defer></script>
+    <script src="app.js?v=20261228d" defer></script>
   </head>
   <body class="family-page">
     <a class="skip-link" href="#main-content">Đến nội dung chính</a>
@@ -140,6 +140,17 @@
             <button id="refresh-devices" class="secondary" type="button">Làm mới</button>
           </div>
           <ul id="device-list" class="device-list"></ul>
+          <details class="reset-help">
+            <summary>Muốn ngắt kết nối &amp; reset sạch máy trẻ để làm lại từ đầu?</summary>
+            <p class="field-help">1) Bấm <strong>Gỡ thiết bị</strong> ở trên · 2) Trên PowerShell quyền Administrator của máy trẻ, chạy đúng 1 lệnh sau để trả mạng/DNS về bình thường và xóa sạch dữ liệu cũ:</p>
+            <div class="pair-cmd-item">
+              <div class="pair-cmd-top">
+                <span>Lệnh Reset sạch máy trẻ (1 lệnh)</span>
+                <button type="button" class="secondary copy-cmd-btn" data-copy-target="reset-cmd-agent">Sao chép</button>
+              </div>
+              <pre id="reset-cmd-agent" class="cmd-block">.\.venv\Scripts\python.exe -m agent.service --reset --data-dir .\ogk-demo</pre>
+            </div>
+          </details>
         </div>
         <div class="panel profiles-panel">
           <h2>Hồ sơ trẻ</h2>
@@ -173,7 +184,7 @@
               </div>
               <div class="pair-cmd-item">
                 <div class="pair-cmd-top">
-                  <span>2. Chạy Agent + tự mở giao diện trẻ (PowerShell quyền Administrator)</span>
+                  <span>2. Chạy Agent + tự mở giao diện trẻ (PowerShell quyền Administrator · tắt bằng Ctrl+C hoặc đóng cửa sổ đều tự trả mạng)</span>
                   <button type="button" class="secondary copy-cmd-btn" data-copy-target="pair-cmd-agent">Sao chép</button>
                 </div>
                 <pre id="pair-cmd-agent" class="cmd-block"></pre>

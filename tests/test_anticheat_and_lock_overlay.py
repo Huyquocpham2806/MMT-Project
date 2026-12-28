@@ -400,3 +400,112 @@ def test_parent_approving_unblock_request_automatically_unblocks_domain_and_app(
     core.sync_once()
     assert core.policy_version == 4
     assert core.appctl.evaluate_process("charmap.exe")[0] is False
+
+
+def test_blocked_dns_sets_short_soa_negative_ttl_and_unblocking_allows_companion_cdns() -> None:
+    """NXDOMAIN phai kem SOA TTL=5s de tranh cache treo sau mo chan; mo tiktok.com cho phep luon CDN."""
+
+    def fake_upstream(raw_query: bytes) -> bytes:
+        req = DNSRecord.parse(raw_query)
+        qname = str(req.q.qname).rstrip(".").lower()
+        rep = req.reply()
+        rep.header.ra = 1
+        if qname == "cloaked.example.test":
+            rep.add_answer(RR(req.q.qname, QTYPE.CNAME, rdata=CNAME("www.tiktok.com."), ttl=60))
+        else:
+            rep.add_answer(RR(req.q.qname, QTYPE.A, rdata=A("198.51.100.5"), ttl=60))
+        return rep.pack()
+
+    engine = DNSFilterEngine(
+        device_id="dev_01",
+        policy=DNSPolicy.from_policy_dict(
+            {
+                "policy_id": "pol_soa",
+                "policy_version": 1,
+                "child_id": "ch_01",
+                "set_by": "Bố Huy",
+                "domain_rules": {
+                    "blocked": ["tiktok.com"],
+                    "allowed": [],
+                    "blocked_categories": [],
+                },
+            }
+        ),
+        upstream_forward_fn=fake_upstream,
+    )
+
+    for query_domain in ("www.tiktok.com", "cloaked.example.test"):
+        rep = DNSRecord.parse(
+            engine.handle_dns_packet(DNSRecord.question(query_domain, "A").pack())
+        )
+        assert rep.header.rcode == RCODE.NXDOMAIN
+        soa_records = [rr for rr in rep.auth if rr.rtype == QTYPE.SOA]
+        assert len(soa_records) == 1
+        assert soa_records[0].ttl == 5
+        assert soa_records[0].rdata.times[4] == 5
+
+    # Khi phu huynh mo chan tiktok.com (them vao allowed), toan bo CDN dong hanh cung phai duoc mo.
+    engine.update_policy(
+        {
+            "policy_id": "pol_soa",
+            "policy_version": 2,
+            "child_id": "ch_01",
+            "set_by": "Bố Huy",
+            "domain_rules": {
+                "blocked": ["tiktok.com"],
+                "allowed": ["tiktok.com"],
+                "blocked_categories": [],
+            },
+        }
+    )
+    for dom in ("tiktok.com", "www.tiktok.com", "tiktokv.com", "tiktokcdn.com", "ttwstatic.com"):
+        assert engine.evaluate_domain(dom).action == "allow", f"{dom} must be allowed after unblock"
+
+
+def test_block_seq_repeats_after_cooldown_and_reset_cli_cleans_data_dir(tmp_path: Path) -> None:
+    """block_seq tang lai sau 8s de Tray hien lai popup chan; --reset xoa sach thu muc du lieu."""
+    from agent.service import main as agent_main
+
+    mono = [100.0]
+    core = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_01",
+            data_dir=tmp_path / "agent_seq",
+            local_token="tok-seq-12345678",
+            enable_ipc=False,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+        ),
+        monotonic_fn=lambda: mono[0],
+    )
+    assert core.get_local_status()["block_seq"] == 0
+
+    core._on_enforcement_block({"subject": "tiktok.com", "reason": "Bị chặn", "set_by": "Bố Huy"})
+    assert core.get_local_status()["block_seq"] == 1
+
+    # Lap lai cung ten mien sau 2s -> chua tang (tranh spam popup lien tuc).
+    mono[0] += 2.0
+    core._on_enforcement_block({"subject": "tiktok.com", "reason": "Bị chặn", "set_by": "Bố Huy"})
+    assert core.get_local_status()["block_seq"] == 1
+
+    # Sau 9s mo lai TikTok -> tang block_seq len 2 de Tray hien lai thong bao giai thich.
+    mono[0] += 9.0
+    core._on_enforcement_block({"subject": "tiktok.com", "reason": "Bị chặn", "set_by": "Bố Huy"})
+    assert core.get_local_status()["block_seq"] == 2
+
+    # Ten mien khac -> tang ngay lap tuc.
+    mono[0] += 1.0
+    core._on_enforcement_block({"subject": "facebook.com", "reason": "Bị chặn", "set_by": "Bố Huy"})
+    assert core.get_local_status()["block_seq"] == 3
+
+    # Goi stop() hai lan (nhu khi nut X + finally cung chay) phai an toan tuyet doi.
+    core.stop()
+    core.stop()
+
+    # Lenh --reset phai xoa sach thu muc du lieu cuc bo.
+    reset_dir = tmp_path / "demo_to_reset"
+    reset_dir.mkdir()
+    (reset_dir / "device_creds.dat").write_text("secret-placeholder", encoding="utf-8")
+    (reset_dir / "local_ipc.token").write_text("tok", encoding="utf-8")
+    assert agent_main(["--reset", "--data-dir", str(reset_dir)]) == 0
+    assert not reset_dir.exists()

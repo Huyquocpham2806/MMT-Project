@@ -147,6 +147,29 @@ async function loadDevices() {
     state.textContent = revoked ? "Đã gỡ" : (online ? "Online" : "Offline");
     state.className = `device-state ${online ? "online" : "offline"}`;
     row.append(label, state);
+    if (!revoked) {
+      const unpairBtn = document.createElement("button");
+      unpairBtn.type = "button";
+      unpairBtn.className = "secondary unpair-btn";
+      unpairBtn.textContent = "Gỡ thiết bị";
+      unpairBtn.addEventListener("click", async () => {
+        if (typeof confirm === "function") {
+          const ok = confirm(`Gỡ kết nối máy "${device.hostname || device.device_id}" khỏi tài khoản?`);
+          if (!ok) return;
+        }
+        unpairBtn.disabled = true;
+        try {
+          await requestJson(`/devices/${encodeURIComponent(device.device_id)}`, "DELETE");
+          await loadDevices();
+          await loadFamilyOverview();
+          report(`Đã gỡ thiết bị ${device.hostname || device.device_id}. Chạy lệnh --reset trên máy trẻ để xóa dữ liệu cũ.`);
+        } catch (error) {
+          report("Không gỡ được thiết bị", error);
+          unpairBtn.disabled = false;
+        }
+      });
+      row.append(unpairBtn);
+    }
     if (!revoked && (typeof device.used_sec_today === "number" || stateLabels[device.state])) {
       const meta = document.createElement("span");
       meta.className = `device-meta${device.state === "locked" ? " locked" : ""}`;

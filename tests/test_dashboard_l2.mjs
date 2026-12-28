@@ -168,3 +168,56 @@ test('child audit view rejects ?token= query parameter without leaking it to ser
   assert.match(elements.get('status').textContent, /\?token=/);
   assert.deepEqual(replacedUrls, ['/policy.html?view=child&child_id=ch_01']);
 });
+
+test('parent policy page auto-fills set_by from logged-in parent display_name in /auth/me', async () => {
+  const elements = new Map();
+  const calls = [];
+  const setByInput = element();
+  const formEl = element();
+  formEl.querySelector = (selector) => (selector.includes('name="set_by"') ? setByInput : null);
+  elements.set('policy-form', formEl);
+
+  const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
+  const context = {
+    categories, paint, buildPolicy, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
+    URLSearchParams, location: { search: '', hash: '', pathname: '/policy.html' },
+    history: { replaceState() {} },
+    document: {
+      cookie: 'csrf_token=tok-me', querySelector: () => null,
+      getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
+      createElement: element, createTextNode: text => text,
+    },
+    FormData: class {
+      constructor() { this.data = { ...values(), set_by: setByInput.value, category: 'games', safesearch: 'on' }; delete this.data.categories; }
+      [Symbol.iterator]() { return Object.entries(this.data)[Symbol.iterator](); }
+      getAll(key) { return key === 'category' ? ['games'] : []; }
+      has(key) { return key in this.data; }
+    },
+    fetch: async (path, options) => {
+      calls.push({ path, options });
+      if (path === '/auth/me') {
+        return { ok: true, status: 200, json: async () => ({ user_id: 'par_01', display_name: 'Bố Huy', email: 'huy@example.test', csrf_token: 'tok-me' }) };
+      }
+      if (path === '/children') return { ok: true, status: 200, json: async () => ({ children: [{ child_id: 'ch_01', name: 'An' }] }) };
+      if (path === '/children/ch_01/policy') {
+        if (options.method === 'GET') {
+          return { ok: true, status: 200, json: async () => ({ policy_version: 2, set_by: 'Tên cũ', daily_quota_min: { weekday: 90, weekend: 120 }, domain_rules: { blocked: [], allowed: [], blocked_categories: ['games'] }, app_rules: { mode: 'blocklist', items: [] }, exempt: ['111.gov.vn'], safesearch: true, schedule: schedule() }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ policy_version: 3 }) };
+      }
+      if (path.endsWith('/audit')) return { ok: true, status: 200, json: async () => ({ items: [] }) };
+      return { ok: true, status: 204, json: async () => null };
+    },
+    console: { info() {} },
+  };
+  context.api = createApi({ fetcher: context.fetch, document: context.document });
+  runInNewContext(source, context);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(setByInput.value, 'Bố Huy');
+  await formEl.listeners.submit({ preventDefault() {}, currentTarget: formEl });
+  const putReq = calls.find(c => c.options.method === 'PUT' && c.path === '/children/ch_01/policy');
+  assert.ok(putReq);
+  assert.equal(JSON.parse(putReq.options.body).set_by, 'Bố Huy');
+});

@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -63,8 +64,10 @@ from agent.platform_win import (
     get_active_network_interfaces,
     get_data_dir,
     get_device_fingerprint,
+    get_foreground_process_pid,
     get_idle_seconds_local,
     get_local_token_path,
+    install_windows_close_handler,
     is_current_process_admin,
     is_interactive_user_logged_in,
     is_tray_process_running,
@@ -734,6 +737,8 @@ class OGKAgentCore:
         )
 
         self._lock = threading.RLock()
+        self._stop_lock = threading.Lock()
+        self._stopped = False
         self._stop_event = threading.Event()
         self._sync_now_event = threading.Event()
         self.stop_reason: str = ""
@@ -769,6 +774,7 @@ class OGKAgentCore:
         self.appctl = appctl or AppController(
             device_id=self.device_id,
             policy=initial_policy,
+            foreground_pid_fn=get_foreground_process_pid if sys.platform == "win32" else None,
             monotonic_fn=self._monotonic_fn,
             wall_clock_fn=self._wall_clock_fn,
         )
@@ -820,6 +826,9 @@ class OGKAgentCore:
         self._last_tray_relaunch_mono: float | None = None
         self._scm_session_locked: bool | None = None
         self._recent_enforcement_block: dict[str, str] | None = None
+        self._block_seq: int = 0
+        self._last_block_notify_mono: float = 0.0
+        self._last_block_notify_subject: str = ""
         self._blocked_count_today: int = 0
         self._last_app_scan_mono: float = now_init - self.config.app_scan_interval_sec
         self._last_app_checkpoint_mono: float = now_init
@@ -893,8 +902,17 @@ class OGKAgentCore:
 
     def _on_enforcement_block(self, block_info: dict[str, str]) -> None:
         """Cap nhat thong tin chan gan nhat tu appctl / dnsproxy cho Tray UI (NT4)."""
+        now_mono = self._monotonic_fn()
+        subj = str(block_info.get("subject") or "").strip().lower()
         with self._lock:
             self._recent_enforcement_block = dict(block_info)
+            if (
+                subj != self._last_block_notify_subject
+                or (now_mono - self._last_block_notify_mono) >= 8.0
+            ):
+                self._block_seq += 1
+                self._last_block_notify_mono = now_mono
+                self._last_block_notify_subject = subj
 
     @property
     def policy_version(self) -> int:
@@ -1150,6 +1168,7 @@ class OGKAgentCore:
                 block_override = None
             status_payload = self.timekeeper.get_status(last_block_override=block_override)
             status_payload["lock_mode"] = self.config.lock_mode
+            status_payload["block_seq"] = self._block_seq
             return status_payload
 
     def get_transparency_report(self) -> dict[str, Any]:
@@ -1367,9 +1386,12 @@ class OGKAgentCore:
             self._last_lock_attempt_mono = None
 
         # Quet ung dung theo chu ky app_scan_interval_sec (mac dinh 2s).
+        # Khi man hinh khoa hoac tre dang ranh (idle), van chan app nhung KHONG tinh thoi luong.
         if (now_mono - self._last_app_scan_mono) >= self.config.app_scan_interval_sec:
             self._last_app_scan_mono = now_mono
-            scan_res = self.appctl.scan_once()
+            scan_res = self.appctl.scan_once(
+                track_usage=(not screen_locked and tick_result.state == "active")
+            )
             for ev in scan_res.events:
                 self._record_event(ev)
             if scan_res.last_block is not None:
@@ -1389,6 +1411,7 @@ class OGKAgentCore:
         # Watchdog DNS card mang (M3 - chong doi DNS thu cong sang 8.8.8.8).
         if (
             self.config.manage_system_dns
+            and not self._stop_event.is_set()
             and (now_mono - self._last_dns_check_mono) >= self.config.dns_watchdog_interval_sec
         ):
             self._last_dns_check_mono = now_mono
@@ -1490,6 +1513,8 @@ class OGKAgentCore:
 
     def start(self) -> None:
         """Khoi dong Local IPC, DNS Proxy va cac luong thuc thi / dong bo."""
+        with self._stop_lock:
+            self._stopped = False
         self._stop_event.clear()
         if self.ipc_server is not None:
             self.ipc_server.start()
@@ -1533,43 +1558,127 @@ class OGKAgentCore:
         return self._stop_event.wait(timeout=timeout)
 
     def stop(self) -> None:
-        """Dung sach se moi luong, dong DNS Proxy, Local IPC va khoi phuc DNS card mang."""
+        """Dung sach se moi luong, dong DNS Proxy, Local IPC va khoi phuc DNS card mang.
+
+        Ham an toan khi duoc goi dong thoi tu ca Console close handler (nut X tren
+        PowerShell) va khoi ``finally``; uu tien tra DNS/Firewall ve mac dinh truoc khi
+        cho cac luong nen dung de tranh kẹt DNS 127.0.0.1 khi cua so bi dong gap.
+        """
         self.request_stop("shutdown")
-        for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(timeout=3.0)
-        self._threads.clear()
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
 
-        if self.dns_server is not None:
-            self.dns_server.stop()
-        if self.ipc_server is not None:
-            self.ipc_server.stop()
-        if self.config.manage_system_dns:
-            remove_dns_firewall_guard()
-            clear_hosts_managed_block()
-            restore_browser_doh_policies()
-            targets = (
-                [self.config.network_interface]
-                if self.config.network_interface
-                else get_active_network_interfaces()
-            )
-            for iface in targets:
-                restore_interface_dns_dhcp(iface)
-                restore_interface_dns_dhcp_ipv6(iface)
-            self._flush_dns_fn()
+            # Uu tien khoi phuc DNS/Firewall/hosts/DoH truoc de ke ca khi Windows dong
+            # gap cua so Console (CTRL_CLOSE_EVENT ~5s), mang tren may tre van hoat dong lai ngay.
+            if self.config.manage_system_dns:
+                try:
+                    remove_dns_firewall_guard()
+                    clear_hosts_managed_block()
+                    restore_browser_doh_policies()
+                    targets = (
+                        [self.config.network_interface]
+                        if self.config.network_interface
+                        else get_active_network_interfaces()
+                    )
+                    for iface in targets:
+                        restore_interface_dns_dhcp(iface)
+                        restore_interface_dns_dhcp_ipv6(iface)
+                    self._flush_dns_fn()
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.warning("[L0][agent ] Failed to restore DNS on shutdown: %s", exc)
 
-        for ev in self.appctl.flush_active_durations(clear_active=True):
+            if self.dns_server is not None:
+                self.dns_server.stop()
+            if self.ipc_server is not None:
+                self.ipc_server.stop()
+
+            for thread in self._threads:
+                if thread is not threading.current_thread():
+                    thread.join(timeout=1.5)
+            self._threads.clear()
+
+            for ev in self.appctl.flush_active_durations(clear_active=True):
+                try:
+                    self._record_event(ev)
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.warning(
+                        "[L4][agent ] Could not flush app_stop event on shutdown: %s", exc
+                    )
+
             try:
-                self._record_event(ev)
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("[L4][agent ] Could not flush app_stop event on shutdown: %s", exc)
+                self.persist_runtime_state()
+            except OSError as exc:
+                LOGGER.warning("[L3][agent ] Could not persist runtime state on shutdown: %s", exc)
 
+            LOGGER.info("[L0][agent ] OGK Agent stopped cleanly (reason=%s)", self.stop_reason)
+
+
+def reset_local_agent(
+    data_dir: Path,
+    *,
+    network_interface: str = "",
+) -> dict[str, Any]:
+    """Reset toan bo ket noi OGK tren may tre ve trang thai ban dau chi voi 1 lenh.
+
+    Thuc hien tuan tu:
+    1. Dung cac tien trinh OGK Tray/Agent cu dang chay (chi khop ``agent.tray`` / ``agent.service``).
+    2. Go Firewall rules ``OGK-DNS-Guard-*``, xoa block DoH trong ``hosts``, khoi phuc DoH Policy.
+    3. Tra DNS IPv4 & IPv6 cua moi card mang dang bat ve DHCP tu dong + flush DNS cache.
+    4. Xoa sach thu muc du lieu ghep doi cuc bo (``data_dir``).
+    """
+    stopped_pids: list[int] = []
+    if sys.platform == "win32":
         try:
-            self.persist_runtime_state()
-        except OSError as exc:
-            LOGGER.warning("[L3][agent ] Could not persist runtime state on shutdown: %s", exc)
+            import psutil
 
-        LOGGER.info("[L0][agent ] OGK Agent stopped cleanly (reason=%s)", self.stop_reason)
+            my_pid = os.getpid()
+            for proc in psutil.process_iter(["pid", "cmdline"]):
+                try:
+                    pid = int(proc.info.get("pid") or 0)
+                    if not pid or pid == my_pid:
+                        continue
+                    cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+                    if "agent.tray" in cmdline or "agent.service" in cmdline:
+                        proc.terminate()
+                        stopped_pids.append(pid)
+                except (psutil.Error, OSError):
+                    continue
+            if stopped_pids:
+                time.sleep(0.5)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("[L0][agent ] Could not terminate existing OGK processes: %s", exc)
+
+    remove_dns_firewall_guard()
+    clear_hosts_managed_block()
+    restore_browser_doh_policies()
+    targets = [network_interface] if network_interface else get_active_network_interfaces()
+    for iface in targets:
+        restore_interface_dns_dhcp(iface)
+        restore_interface_dns_dhcp_ipv6(iface)
+    flush_dns_cache()
+
+    removed_data_dir = False
+    if data_dir.exists():
+        try:
+            shutil.rmtree(data_dir)
+            removed_data_dir = True
+        except OSError as exc:
+            LOGGER.warning("[L0][agent ] Could not remove %s cleanly: %s", data_dir, exc)
+
+    LOGGER.info(
+        "[L0][agent ] Reset completed (stopped=%d, interfaces=%d, removed_data_dir=%s, path=%s)",
+        len(stopped_pids),
+        len(targets),
+        removed_data_dir,
+        data_dir,
+    )
+    return {
+        "stopped_pids": stopped_pids,
+        "restored_interfaces": list(targets),
+        "removed_data_dir": removed_data_dir,
+    }
 
 
 # ----------------------------------------------------------------------
@@ -1740,6 +1849,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ping", action="store_true", help="L0: kiem tra /ping toi Server")
     parser.add_argument("--enroll", default="", help="L1: nhap ma ghep doi 8 ky tu")
     parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Khoi phuc DNS/Firewall/hosts ve mac dinh va xoa sach du lieu ghep doi cuc bo",
+    )
+    parser.add_argument(
         "--configure-recovery",
         action="store_true",
         help="Cau hinh sc.exe failure tu khoi dong lai Service (M5)",
@@ -1747,6 +1861,11 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parser.parse_args(args_list)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if parsed.reset:
+        target_dir = parsed.data_dir if parsed.data_dir is not None else get_data_dir(None)
+        reset_local_agent(target_dir)
+        return 0
+
     data_dir = get_data_dir(parsed.data_dir)
     pinned_sha256 = parsed.pin_sha256.strip() or None
 
@@ -1843,6 +1962,9 @@ def main(argv: list[str] | None = None) -> int:
             launch_tray_fn=_launch_dev_tray if not parsed.no_tray_check else None,
         )
         core.start()
+        # Giu tham chieu callback de ctypes khong GC trong luc PowerShell dang chay;
+        # khi nguoi dung bam nut X dong cua so, DNS/Firewall se tu dong duoc tra ve mac dinh.
+        _close_handler_ref = install_windows_close_handler(core.stop)
         if not parsed.no_tray_check and sys.platform == "win32" and not is_tray_process_running():
             _launch_dev_tray()
         try:
@@ -1852,6 +1974,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
         finally:
             core.stop()
+            _ = _close_handler_ref
         return 0
 
     parser.print_help()

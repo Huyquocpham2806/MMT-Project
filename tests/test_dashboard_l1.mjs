@@ -221,3 +221,61 @@ test("family overview renders usage chart, top websites, quick controls, and cop
   await elements.get("quick-lock").trigger("click");
   assert.ok(calls.some((c) => c.path === "/children/ch_01/commands" && JSON.parse(c.options.body).cmd === "lock"));
 });
+
+test("unpair button revokes device via DELETE /devices/{id} with CSRF while preserving row layout", async () => {
+  const { elements, calls, setDevices } = await setup();
+  let currentDevices = [
+    { device_id: "dev_01", hostname: "WIN11-AN", online: true, revoked: false },
+    { device_id: "dev_02", hostname: "WIN11-OLD", online: false, revoked: true },
+  ];
+  setDevices(currentDevices);
+  await elements.get("refresh-devices").trigger("click");
+
+  const rows = elements.get("device-list").children;
+  assert.equal(rows[0].children[0].textContent, "WIN11-AN");
+  assert.equal(rows[0].children[1].textContent, "Online");
+  const unpairBtn = rows[0].children.find((child) => child.tag === "button" && child.textContent === "Gỡ thiết bị");
+  assert.ok(unpairBtn, "Expected unpair button on active device row");
+  assert.equal(rows[1].children.some((child) => child.tag === "button"), false, "Revoked device must not show unpair button");
+
+  // Run an isolated context that also stubs DELETE /devices/dev_01.
+  const delCalls = [];
+  const ids = [
+    "app-status", "auth-section", "family-section", "login-form", "register-form",
+    "login-email", "register-email", "child-form", "child-select", "pair-button",
+    "pair-result", "pair-code", "pair-countdown", "device-list", "refresh-devices",
+    "logout-button",
+  ];
+  const delElements = new Map(ids.map((id) => [id, element(id === "child-select" ? "select" : "div")]));
+  delElements.get("family-section").hidden = true;
+  runInNewContext(script, {
+    document: {
+      cookie: "csrf_token=tok-unpair",
+      getElementById: (id) => delElements.get(id),
+      querySelector: () => null,
+      createElement: (tag) => element(tag),
+    },
+    FormData: class { constructor(form) { this.values = form.values; } get(key) { return this.values[key]; } },
+    fetch: async (path, options) => {
+      delCalls.push({ path, options });
+      if (path === "/children") return { ok: true, status: 200, json: async () => [] };
+      if (path === "/devices" && options.method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ devices: currentDevices }) };
+      }
+      if (path === "/devices/dev_01" && options.method === "DELETE") {
+        currentDevices = currentDevices.map((d) => (d.device_id === "dev_01" ? { ...d, online: false, revoked: true } : d));
+        return { ok: true, status: 200, json: async () => ({ status: "revoked", device_id: "dev_01" }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+    setInterval: () => 1,
+    console: { info() {}, error() {} },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const btn = delElements.get("device-list").children[0].children.find((c) => c.tag === "button");
+  await btn.trigger("click");
+  const delReq = delCalls.find((c) => c.path === "/devices/dev_01" && c.options.method === "DELETE");
+  assert.ok(delReq, "Clicking Gỡ thiết bị must call DELETE /devices/dev_01");
+  assert.equal(delReq.options.headers["X-CSRF-Token"], "tok-unpair");
+  assert.equal(delElements.get("device-list").children[0].children[1].textContent, "Đã gỡ");
+});

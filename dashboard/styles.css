@@ -107,9 +107,13 @@ button:disabled { font-weight: 500; }
 .inline-form button { flex-shrink: 0; }
 .profiles-panel > label { margin-block-end: 8px; }
 .device-list { padding: 0; margin: 0; list-style: none; }
-.device-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; padding-block: 16px; border-block-start: 1px solid var(--line); }
-.device-list li > span:first-child { overflow-wrap: anywhere; font-weight: 600; }
+.device-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; padding-block: 16px; border-block-start: 1px solid var(--line); }
+.device-list li > span:first-child { margin-inline-end: auto; overflow-wrap: anywhere; font-weight: 600; }
 .device-list:not(:has(.device-state)) { color: var(--muted); }
+.unpair-btn { min-height: 34px; padding: 4px 12px; font-size: 12px; color: #8a3928; background: #fcf2ed; border-color: #e4c1b3; }
+.unpair-btn:not(:disabled):hover { background: #f6e1d7; border-color: #c78d78; }
+.reset-help { margin-block-start: 14px; padding-block-start: 10px; border-block-start: 1px dashed var(--line); }
+.reset-help .field-help { margin-block: 6px 10px; }
 .device-meta { flex-basis: 100%; font-size: 13px; color: var(--muted); }
 .device-meta.locked { color: #9c2b23; font-weight: 600; }
 .device-state { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; }

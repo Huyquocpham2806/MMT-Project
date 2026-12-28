@@ -691,6 +691,89 @@ def get_idle_seconds_local() -> float:
     return elapsed_ms / 1000.0
 
 
+def get_foreground_process_pid() -> int | None:
+    """Lay PID cua dung 1 ung dung dang hien o cua so chinh (foreground) tren Windows.
+
+    Nguyen tac quyen rieng tu (AGENTS.md #1 / NT2):
+    Chi doc PID so nguyen qua ``GetForegroundWindow`` + ``GetWindowThreadProcessId``,
+    TUYET DOI KHONG goi ``GetWindowText`` hay doc tieu de cua so / noi dung man hinh.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.POINTER(ctypes.wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = ctypes.wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None
+
+        # Neu cua so chinh la khung UWP (ApplicationFrameHost.exe), tim PID tien trinh con thuc su.
+        try:
+            proc_name = psutil.Process(int(pid.value)).name().strip().lower()
+        except (psutil.Error, OSError):
+            proc_name = ""
+        if proc_name == "applicationframehost.exe":
+            child_pids: list[int] = []
+            enum_cb_type = ctypes.WINFUNCTYPE(
+                ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM
+            )
+
+            def _cb(child_hwnd: int, _lparam: int) -> bool:
+                cpid = ctypes.wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(child_hwnd, ctypes.byref(cpid))
+                if cpid.value and cpid.value != pid.value:
+                    child_pids.append(int(cpid.value))
+                    return False
+                return True
+
+            user32.EnumChildWindows(hwnd, enum_cb_type(_cb), 0)
+            if child_pids:
+                return child_pids[0]
+
+        return int(pid.value)
+    except OSError:
+        return None
+
+
+def install_windows_close_handler(on_close: Callable[[], None]) -> Any:
+    """Bat su kien dong cua so Console Windows (nut X / logoff / shutdown) de don DNS sach se."""
+    if sys.platform != "win32":
+        return None
+    try:
+        handler_type = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.DWORD)
+
+        def _handler(ctrl_type: int) -> bool:
+            # 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE (nut X), 5=LOGOFF, 6=SHUTDOWN
+            if ctrl_type in (0, 1, 2, 5, 6):
+                try:
+                    on_close()
+                except Exception:  # noqa: BLE001
+                    LOGGER.debug("[L0][agent ] Console close handler raised error")
+                return ctrl_type in (2, 5, 6)
+            return False
+
+        cb = handler_type(_handler)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetConsoleCtrlHandler.argtypes = [handler_type, ctypes.wintypes.BOOL]
+        kernel32.SetConsoleCtrlHandler.restype = ctypes.wintypes.BOOL
+        if kernel32.SetConsoleCtrlHandler(cb, True):
+            return cb
+    except OSError:
+        return None
+    return None
+
+
 def lock_active_session() -> bool:
     """Khoa man hinh phien lam viec hien tai theo co che chuan cua Windows.
 

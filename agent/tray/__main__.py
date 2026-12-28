@@ -104,7 +104,7 @@ def _show_styled_popup(
     font_family: str = "Segoe UI",
     action_label: str | None = None,
     on_action: Callable[[], None] | None = None,
-) -> None:
+) -> Any:
     """Open a clean, nonmodal child-friendly dialog matching OGK's palette."""
     import tkinter as tk
 
@@ -180,6 +180,7 @@ def _show_styled_popup(
         cursor="hand2",
     )
     btn.pack(side="right")
+    return popup
 
 
 class _LockOverlay:
@@ -796,9 +797,11 @@ def show_session(icon: TrayIcon) -> None:
             results.put(None)
 
     latest_used_sec: float | None = None
+    last_block_seq = 0
+    active_block_popup: Any = None
 
     def tick() -> None:
-        nonlocal last_block, latest_used_sec
+        nonlocal last_block, latest_used_sec, last_block_seq, active_block_popup
         if not icon.visible:
             LOGGER.error("[L3][agent] Tray invisible; stopping UI")
             stopped.set()
@@ -934,10 +937,23 @@ def show_session(icon: TrayIcon) -> None:
                 )
                 quick_unblock_btn.pack_forget()
 
-            if block and block != last_block and not lock_overlay.is_active:
+            raw_seq = status.get("block_seq", 0)
+            block_seq = (
+                int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+            )
+            is_new_block = bool(
+                block and (block != last_block or (block_seq > 0 and block_seq > last_block_seq))
+            )
+            if is_new_block and not lock_overlay.is_active:
                 subj_for_req = str(block.get("subject") or "").strip().lower()
                 can_ask_unblock = bool(subj_for_req and subj_for_req != "screen_time")
-                _show_styled_popup(
+                if active_block_popup is not None:
+                    try:
+                        if active_block_popup.winfo_exists():
+                            active_block_popup.destroy()
+                    except Exception:  # noqa: BLE001
+                        LOGGER.debug("[L3][agent] Previous block popup close skipped")
+                active_block_popup = _show_styled_popup(
                     root,
                     "OGK · Vì sao bị chặn?",
                     "Đã chặn theo luật gia đình",
@@ -953,6 +969,7 @@ def show_session(icon: TrayIcon) -> None:
                 )
                 LOGGER.info("[L3][agent] Block explanation displayed")
             last_block = block
+            last_block_seq = max(last_block_seq, block_seq)
             if should_lock:
                 if status.get("lock_mode", "overlay") == "os":
                     lock_workstation()
