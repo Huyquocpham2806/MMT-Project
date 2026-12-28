@@ -77,8 +77,37 @@ DOH_BLOCK_DOMAINS: frozenset[str] = frozenset(
         "dns.nextdns.io",
         "doh.cleanbrowsing.org",
         "doh.dns.sb",
+        "doh.dns.apple.com",
+        "doh.pub",
+        "dns.alidns.com",
+        "doh.mullvad.net",
+        "dns.controld.com",
+        "freedns.controld.com",
+        "doh.tiar.app",
     }
 )
+
+# Cac ten mien dong hanh / rut gon / CDN cua cac nen tang pho bien.
+# Khi phu huynh chan ten mien chinh (vd facebook.com, tiktok.com), tu dong chan luon
+# cac bien the dong hanh de chong lach qua fb.com, youtu.be, tiktokv.com, fbcdn.net...
+DOMAIN_COMPANION_ALIASES: dict[str, tuple[str, ...]] = {
+    "facebook.com": ("fb.com", "fb.me", "m.me", "fbcdn.net", "fbsbx.com"),
+    "tiktok.com": (
+        "tiktokv.com",
+        "tiktokcdn.com",
+        "tiktokcdn-us.com",
+        "tiktokcdn-eu.com",
+        "musical.ly",
+        "byteoversea.com",
+        "ttwstatic.com",
+    ),
+    "youtube.com": ("youtu.be", "ytimg.com", "googlevideo.com"),
+    "instagram.com": ("instagr.am", "cdninstagram.com"),
+    "x.com": ("twitter.com", "t.co", "twimg.com"),
+    "twitter.com": ("x.com", "t.co", "twimg.com"),
+    "roblox.com": ("rbxcdn.com", "roblox.gg"),
+    "discord.com": ("discord.gg", "discordapp.com", "discordapp.net"),
+}
 
 # Anh xa DNS cuong che SafeSearch cho cac cong cu tim kiem pho bien (F2).
 SAFESEARCH_TARGETS: dict[str, str] = {
@@ -158,11 +187,20 @@ def _format_utc_iso(dt_utc: datetime) -> str:
 
 
 def normalize_domain(raw: str) -> str:
-    """Chuan hoa ten mien ve chu thuong, loai bo URL, nhan rong va ky tu dieu khien."""
+    """Chuan hoa ten mien ve chu thuong ASCII/Punycode, loai bo URL va ky tu dieu khien."""
     cleaned = raw.strip().lower().rstrip(".")
     if not cleaned or len(cleaned) > 253 or cleaned.startswith("."):
         return ""
     if any(tok in cleaned for tok in _FORBIDDEN_URL_TOKENS):
+        return ""
+    if any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
+        return ""
+    if any(ord(ch) > 126 for ch in cleaned):
+        try:
+            cleaned = cleaned.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return ""
+    if not cleaned or len(cleaned) > 253:
         return ""
     if any(ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
         return ""
@@ -263,16 +301,31 @@ class DNSPolicy:
         """Doc va chuan hoa truong ``domain_rules``, ``exempt``, ``safesearch`` tu Policy JSON."""
         domain_rules = raw.get("domain_rules") or {}
 
-        blocked = frozenset(
+        raw_blocked = {
             dom
             for item in (domain_rules.get("blocked") or [])
             if (dom := normalize_domain(str(item)))
-        )
+        }
         allowed = frozenset(
             dom
             for item in (domain_rules.get("allowed") or [])
             if (dom := normalize_domain(str(item)))
         )
+        policy_exempt = frozenset(
+            dom for item in (raw.get("exempt") or []) if (dom := normalize_domain(str(item)))
+        )
+        # Luon hop voi danh sach mien chan vinh vien NT6 de khong policy nao xoa duoc.
+        exempt = PERMANENT_EXEMPT_DOMAINS | policy_exempt
+
+        # Tu dong mo rong cac ten mien dong hanh (vd chan tiktok.com -> chan tiktokv.com,
+        # tiktokcdn.com; chan facebook.com -> chan fb.com, fbcdn.net) tru mien duoc phep/mien chan.
+        expanded_blocked = set(raw_blocked)
+        for dom in list(raw_blocked):
+            for alias in DOMAIN_COMPANION_ALIASES.get(dom, ()):
+                if alias not in allowed and alias not in exempt:
+                    expanded_blocked.add(alias)
+        blocked = frozenset(expanded_blocked)
+
         blocked_cats_raw = domain_rules.get("blocked_categories")
         if blocked_cats_raw is None:
             blocked_categories = frozenset({"games", "social", "inappropriate"})
@@ -280,12 +333,6 @@ class DNSPolicy:
             blocked_categories = frozenset(
                 str(cat).strip().lower() for cat in blocked_cats_raw if str(cat).strip()
             )
-
-        policy_exempt = frozenset(
-            dom for item in (raw.get("exempt") or []) if (dom := normalize_domain(str(item)))
-        )
-        # Luon hop voi danh sach mien chan vinh vien NT6 de khong policy nao xoa duoc.
-        exempt = PERMANENT_EXEMPT_DOMAINS | policy_exempt
 
         set_by = str(raw.get("set_by") or "Phụ huynh").strip() or "Phụ huynh"
         return cls(
@@ -650,10 +697,41 @@ class DNSFilterEngine:
             )
             return self._build_safesearch_reply(request, decision.safesearch_target)
 
-        # Cho phep -> chuyen tiep toi upstream DNS (1.1.1.1:53 hoac tuy chon).
-        self._emit_event("domain_query", qname, policy)
+        # Cho phep -> chuyen tiep toi upstream DNS (1.1.1.1:53 hoac tuy chon) va kiem tra CNAME cloaking.
         try:
-            return self._forward_upstream(raw_packet, request.header.id, expected_qname=qname)
+            raw_upstream = self._forward_upstream(
+                raw_packet, request.header.id, expected_qname=qname
+            )
+            parsed_up = DNSRecord.parse(raw_upstream)
+            for rr in parsed_up.rr:
+                if rr.rtype == QTYPE.CNAME:
+                    cname_target = normalize_domain(str(rr.rdata))
+                    if cname_target:
+                        cname_decision = self.evaluate_domain(cname_target)
+                        if cname_decision.action == "block":
+                            blocked_reply = request.reply()
+                            blocked_reply.header.ra = 1
+                            blocked_reply.header.rcode = RCODE.NXDOMAIN
+                            subject_2ld = extract_second_level_domain(cname_target) or qname
+                            block_info = {
+                                "subject": subject_2ld,
+                                "reason": f"{cname_decision.reason} (phát hiện chuyển hướng CNAME)",
+                                "set_by": policy.set_by,
+                            }
+                            with self._lock:
+                                self._last_block = block_info
+                            if self.on_block is not None:
+                                self.on_block(block_info)
+                            self._emit_event("blocked_domain", cname_target, policy)
+                            LOGGER.info(
+                                "[L3][agent ] Blocked CNAME cloaking %s -> %s (rule=%s)",
+                                qname,
+                                cname_target,
+                                cname_decision.rule,
+                            )
+                            return blocked_reply.pack()
+            self._emit_event("domain_query", qname, policy)
+            return raw_upstream
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("[L3][agent ] Upstream DNS error for %s: %s", qname, exc)
             reply = request.reply()

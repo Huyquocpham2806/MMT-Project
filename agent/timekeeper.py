@@ -405,6 +405,12 @@ class Timekeeper:
             "bonus_sec_today": round(self._bonus_sec_today, 3),
             "last_trusted_utc": _format_utc_iso(trusted_utc),
             "last_server_sync_utc": _format_utc_iso(self._last_server_sync_utc),
+            "manual_lock": bool(self._manual_lock),
+            "manual_lock_set_by": (
+                self._last_block.get("set_by", self.policy.set_by)
+                if self._manual_lock and isinstance(self._last_block, dict)
+                else ""
+            ),
         }
 
     def restore_state(self, saved: dict[str, Any]) -> dict[str, Any] | None:
@@ -412,9 +418,11 @@ class Timekeeper:
 
         Ly do bao mat:
         - Neu dong ho hien tai lui sau ``last_trusted_utc`` qua nguong -> giu moc cao nhat.
-        - Neu dong ho hien tai tua TIEN bat thuong qua ``offline_forward_jump_threshold_sec``
-          khi chua co ``server_ts`` xac thuc -> khong cho reset quota ve 0 hoac nhay sang cuoi
-          tuan (chi cho sang ngay moi khi nhan ``server_ts`` tu Server).
+        - Neu dong ho hien tai tua TIEN qua ngay moi khi chua co ``server_ts`` xac thuc
+          (du chi tua +3h/+5h qua 00:00) hoac vuot ``offline_forward_jump_threshold_sec``
+          -> giu nguyen ngay & ``used_sec_today`` cu cho den khi ``server_ts`` xac nhan
+          ngay moi that su (chong tat mang + tua dong ho qua nua dem de reset quota).
+        - Khoi phuc ``manual_lock`` de reboot khong the go lenh Khoa ngay cua phu huynh.
         - Khoi phuc ``last_server_sync_utc`` de reboot khong reset bo dem offline 3 ngay.
         """
         if not isinstance(saved, dict):
@@ -426,12 +434,20 @@ class Timekeeper:
         if isinstance(saved_sync_raw, str) and saved_sync_raw.strip():
             self._last_server_sync_utc = _parse_utc_iso(saved_sync_raw)
 
+        saved_date = str(saved.get("local_date") or "").strip()
+        saved_used = max(0.0, float(saved.get("used_sec_today", 0.0)))
+        saved_utc: datetime | None = None
         saved_utc_raw = saved.get("last_trusted_utc")
         if isinstance(saved_utc_raw, str) and saved_utc_raw.strip():
             saved_utc = _parse_utc_iso(saved_utc_raw)
             current_anchor = self._trusted_utc_now(now_mono)
             rollback_sec = (saved_utc - current_anchor).total_seconds()
             forward_jump_sec = (current_anchor - saved_utc).total_seconds()
+            crossed_day_unverified = (
+                bool(saved_date)
+                and saved_used > 0.0
+                and current_anchor.astimezone(self._local_tz).date().isoformat() > saved_date
+            )
             if rollback_sec > self.clock_tamper_threshold_sec:
                 self._anchor_utc = saved_utc
                 self._anchor_mono = now_mono
@@ -447,28 +463,35 @@ class Timekeeper:
                     duration_sec=round(rollback_sec),
                     now_mono=now_mono,
                 )
-            elif forward_jump_sec >= self.offline_forward_jump_threshold_sec:
+            elif forward_jump_sec >= self.offline_forward_jump_threshold_sec or (
+                crossed_day_unverified and forward_jump_sec > self.clock_tamper_threshold_sec
+            ):
                 self._anchor_utc = saved_utc
                 self._anchor_mono = now_mono
-                self._clock_tamper_detected = True
-                self._last_tamper_event_mono = now_mono
-                LOGGER.warning(
-                    "[L3][agent ] Suspicious offline forward clock jump (%.1fs); holding previous date until server_ts sync",
-                    forward_jump_sec,
-                )
-                tamper_event = self._make_event(
-                    event_type="quota_warning",
-                    subject="clock_tamper",
-                    duration_sec=round(forward_jump_sec),
-                    now_mono=now_mono,
-                )
+                if forward_jump_sec >= self.offline_forward_jump_threshold_sec:
+                    self._clock_tamper_detected = True
+                    self._last_tamper_event_mono = now_mono
+                    LOGGER.warning(
+                        "[L3][agent ] Suspicious offline forward clock jump (%.1fs); holding previous date until server_ts sync",
+                        forward_jump_sec,
+                    )
+                    tamper_event = self._make_event(
+                        event_type="quota_warning",
+                        subject="clock_tamper",
+                        duration_sec=round(forward_jump_sec),
+                        now_mono=now_mono,
+                    )
+                else:
+                    LOGGER.info(
+                        "[L3][agent ] Unverified offline date rollover (+%.1fs); holding quota until server_ts confirms new day",
+                        forward_jump_sec,
+                    )
 
         local_now = self._trusted_local_now(now_mono)
         self._current_local_date = local_now.date()
 
-        saved_date = str(saved.get("local_date") or "").strip()
         if saved_date == self._current_local_date.isoformat():
-            self._used_sec_today = max(0.0, float(saved.get("used_sec_today", 0.0)))
+            self._used_sec_today = saved_used
             self._bonus_sec_today = max(0.0, float(saved.get("bonus_sec_today", 0.0)))
             rem = self.remaining_sec(now_mono)
             self._warned_thresholds = {w for w in self.policy.warnings_min if rem <= w * 60.0}
@@ -478,6 +501,19 @@ class Timekeeper:
                 round(self._used_sec_today),
                 round(self._bonus_sec_today),
             )
+
+        if bool(saved.get("manual_lock", False)):
+            actor = (
+                str(saved.get("manual_lock_set_by") or self.policy.set_by).strip() or "Phụ huynh"
+            )
+            self._manual_lock = True
+            self._state = "locked"
+            self._last_block = self._make_block_info(
+                "Phụ huynh yêu cầu khóa máy ngay", set_by=actor
+            )
+            self._lock_event_emitted = True
+            LOGGER.info("[L3][agent ] Restored active manual parent lock across reboot")
+
         return tamper_event
 
     # ------------------------------------------------------------------
@@ -523,6 +559,8 @@ class Timekeeper:
         self._anchor_utc = server_utc
         self._anchor_mono = mono
         self._last_server_sync_utc = server_utc
+        # Cho phep sang ngay moi ngay lap tuc khi server_ts xac nhan dung da qua 00:00.
+        self._rollover_day_if_needed(self._trusted_local_now(mono))
 
         skew_sec = (wall_utc - server_utc).total_seconds()
         if abs(skew_sec) > self.clock_tamper_threshold_sec:

@@ -141,3 +141,83 @@ test("supports CONTRACT v1.0 envelopes, display_name registration, and in-memory
   await elements.get("logout-button").trigger("click");
   assert.equal(calls.find((call) => call.path === "/auth/logout").options.headers["X-CSRF-Token"], "server-login-csrf");
 });
+
+test("family overview renders usage chart, top websites, quick controls, and copy-paste agent pairing commands", async () => {
+  const extraIds = [
+    "family-overview", "family-range", "family-auto-refresh", "kpi-state", "kpi-state-sub",
+    "kpi-time", "kpi-time-sub", "kpi-blocked", "kpi-requests", "quick-lock", "quick-unlock",
+    "quick-add-time", "quick-cmd-status", "family-usage-chart", "family-chart-note",
+    "family-top-domains", "family-top-apps", "pair-commands", "pair-cmd-enroll",
+    "pair-cmd-agent", "pair-cmd-tray",
+  ];
+  const baseIds = [
+    "app-status", "auth-section", "family-section", "login-form", "register-form",
+    "login-email", "register-email", "child-form", "child-select", "pair-button",
+    "pair-result", "pair-code", "pair-countdown", "device-list", "refresh-devices",
+    "logout-button",
+  ];
+  const elements = new Map([...baseIds, ...extraIds].map((id) => {
+    const el = element(id === "child-select" || id === "family-range" ? "select" : "div");
+    el.style = {};
+    if (id === "family-auto-refresh") el.checked = false;
+    return [id, el];
+  }));
+  elements.get("family-section").hidden = true;
+  const calls = [];
+  const charts = [];
+  runInNewContext(script, {
+    document: {
+      cookie: "csrf_token=tok-fam",
+      getElementById: (id) => elements.get(id),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => { const el = element(tag); el.style = {}; return el; },
+    },
+    Chart: class { constructor(canvas, cfg) { charts.push(cfg); } destroy() {} },
+    FormData: class { constructor(form) { this.values = form.values; } get(key) { return this.values[key]; } },
+    fetch: async (path, options) => {
+      calls.push({ path, options });
+      if (path === "/auth/me") return { ok: true, status: 200, json: async () => ({ user_id: "par_1", csrf_token: "tok-fam" }) };
+      if (path === "/children") return { ok: true, status: 200, json: async () => ({ children: [{ child_id: "ch_01", name: "Bé Minh" }] }) };
+      if (path === "/devices") return { ok: true, status: 200, json: async () => ({ devices: [{ device_id: "dev_1", child_id: "ch_01", hostname: "WIN11-MINH", online: true, state: "active", used_sec_today: 900, policy_version: 4, revoked: false }] }) };
+      if (path.startsWith("/children/ch_01/reports")) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            total_min: 15.0, blocked_count: 3,
+            by_day: [{ date: "2026-12-28", minutes: 15.0 }],
+            top_apps: [{ subject: "chrome.exe", minutes: 15.0 }],
+            top_domains: [{ subject: "wikipedia.org", count: 12 }, { subject: "example.edu.vn", count: 5 }],
+          }),
+        };
+      }
+      if (path === "/children/ch_01/requests") return { ok: true, status: 200, json: async () => ({ requests: [{ id: "req_1", status: "pending" }] }) };
+      if (path === "/children/ch_01/policy") return { ok: true, status: 200, json: async () => ({ daily_quota_min: { weekday: 90, weekend: 120 } }) };
+      if (path === "/enroll/code") return { ok: true, status: 201, json: async () => ({ code: "ZXCV5678", server_lan_url: "http://10.126.43.35:8000" }) };
+      if (path === "/children/ch_01/commands") return { ok: true, status: 200, json: async () => ({ command_id: "cmd_1", cmd: "lock" }) };
+      throw new Error(`Unexpected fetch: ${path}`);
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    console: { info() {}, error() {} },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.equal(elements.get("kpi-state").textContent, "Đang hoạt động");
+  assert.match(elements.get("kpi-time").textContent, /15\.0 phút/);
+  assert.equal(elements.get("kpi-blocked").textContent, "3 lần");
+  assert.equal(elements.get("kpi-requests").textContent, "1 đang chờ");
+  assert.equal(charts.length, 1);
+  assert.equal(elements.get("family-top-domains").children.length, 2);
+  assert.equal(elements.get("family-top-apps").children.length, 1);
+
+  await elements.get("pair-button").trigger("click");
+  assert.equal(elements.get("pair-commands").hidden, false);
+  assert.match(elements.get("pair-cmd-enroll").textContent, /10\.126\.43\.35:8000.*--enroll ZXCV5678/);
+  assert.match(elements.get("pair-cmd-agent").textContent, /--dns-port 53 --manage-system-dns/);
+  assert.match(elements.get("pair-cmd-tray").textContent, /-m agent\.tray/);
+
+  await elements.get("quick-lock").trigger("click");
+  assert.ok(calls.some((c) => c.path === "/children/ch_01/commands" && JSON.parse(c.options.body).cmd === "lock"));
+});

@@ -1,0 +1,278 @@
+"""Adversarial anti-cheat & lock-overlay verification suite for OGK Agent."""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+from dnslib import CNAME, QTYPE, RCODE, RR, A, DNSRecord
+
+from agent.dnsproxy import DOH_BLOCK_DOMAINS, DNSFilterEngine, DNSPolicy
+from agent.platform_win import (
+    apply_browser_doh_disable,
+    apply_dns_firewall_guard,
+    clear_hosts_managed_block,
+    remove_dns_firewall_guard,
+    restore_browser_doh_policies,
+    sync_hosts_doh_block,
+)
+from agent.service import AgentConfig, OGKAgentCore, build_default_policy
+from agent.timekeeper import Timekeeper
+
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def _ok_proc(stdout: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+
+
+def test_clock_tampering_all_vectors_cannot_cheat_quota_or_manual_lock() -> None:
+    """Kiem tra toan dien cac kich ban doi gio: lui, tua, doi mui gio, reboot qua nua dem, reboot go khoa."""
+    mono = [1000.0]
+    wall = [
+        datetime(2026, 12, 28, 13, 0, 0, tzinfo=UTC)
+    ]  # 20:00 gio VN (con trong lich 07:00-21:00)
+
+    pol = build_default_policy(child_id="ch_01", policy_id="pol_ac", set_by="Mẹ", version=2)
+    pol["daily_quota_min"] = {"weekday": 30, "weekend": 60}
+    pol["timezone"] = "Asia/Ho_Chi_Minh"
+
+    tk = Timekeeper(
+        device_id="dev_01",
+        policy=pol,
+        monotonic_fn=lambda: mono[0],
+        wall_clock_fn=lambda: wall[0],
+    )
+
+    # 1. Dung 25 phut (1500s).
+    mono[0] += 1500.0
+    wall[0] += timedelta(seconds=1500)
+    tk.tick()
+    assert tk.used_sec_today == 1500
+
+    # 2. Lui gio Windows -3 gio khi dang chay -> quota KHONG tang, ghi clock_tamper.
+    mono[0] += 10.0
+    wall[0] -= timedelta(hours=3)
+    res_back = tk.tick()
+    assert res_back.clock_tamper_detected is True
+    assert tk.used_sec_today == 1510
+
+    # 3. Tua TIEN gio Windows +24 gio sang ngay mai khi dang chay -> KHONG reset quota!
+    mono[0] += 10.0
+    wall[0] += timedelta(hours=27)
+    tk.tick()
+    assert tk.used_sec_today == 1520
+
+    # 4. Reboot + tua TIEN gio BIOS chi +5 gio qua 00:00 (20:25 -> 01:25 hom sau) khi mat mang!
+    saved = tk.export_state()
+    mono_reboot = [50.0]
+    wall_fake_tomorrow = [datetime(2026, 12, 28, 18, 25, 0, tzinfo=UTC)]  # 01:25 VN ngay 29/12
+    tk_reboot = Timekeeper(
+        device_id="dev_01",
+        policy=pol,
+        monotonic_fn=lambda: mono_reboot[0],
+        wall_clock_fn=lambda: wall_fake_tomorrow[0],
+    )
+    tk_reboot.restore_state(saved)
+    # Khong duoc reset ve 0 khi chua co server_ts xac nhan ngay moi!
+    assert tk_reboot.used_sec_today == 1520
+
+    # 5. Khi co mang lai va Server tra server_ts that (van la 20:30 ngay 28/12) -> giu nguyen 1520s & bao clock_skew!
+    skew_ev = tk_reboot.sync_server_time("2026-12-28T13:30:00Z")
+    assert skew_ev is not None and skew_ev["subject"] == "clock_skew"
+    assert tk_reboot.used_sec_today == 1520
+
+    # 6. Sang hom sau that su (07:30 VN ngay 29/12 = 00:30 UTC) duoc Server xac nhan -> reset sach ve 0!
+    tk_reboot.sync_server_time("2026-12-29T00:30:00Z")
+    assert tk_reboot.used_sec_today == 0
+
+    # 7. Phu huynh bam Khoa ngay -> tre reboot may -> phai GIU NGUYEN trang thai locked!
+    tk_reboot.apply_command("lock", set_by="Bố")
+    saved_locked = tk_reboot.export_state()
+    assert saved_locked["manual_lock"] is True
+
+    tk_after_lock_reboot = Timekeeper(
+        device_id="dev_01",
+        policy=pol,
+        monotonic_fn=lambda: 10.0,
+        wall_clock_fn=lambda: datetime(2026, 12, 29, 0, 35, 0, tzinfo=UTC),
+    )
+    tk_after_lock_reboot.restore_state(saved_locked)
+    tick_locked = tk_after_lock_reboot.tick()
+    assert tick_locked.state == "locked"
+    assert tick_locked.remaining_sec == 0.0
+    assert tick_locked.last_block is not None and tick_locked.last_block["set_by"] == "Bố"
+
+    # Chi khi phu huynh bam Mo khoa moi duoc mo!
+    tk_after_lock_reboot.apply_command("unlock", minutes=30, set_by="Bố")
+    assert tk_after_lock_reboot.tick().state == "active"
+
+
+def test_domain_evasion_aliases_cname_cloaking_https_qtype_and_exempt() -> None:
+    """Kiem tra chong lach ten mien: subdomain, viet hoa, alias fb/tiktok/youtu.be, CNAME cloaking, HTTPS qtype."""
+    blocks: list[dict[str, str]] = []
+    events: list[dict] = []
+
+    def fake_upstream(raw_query: bytes) -> bytes:
+        req = DNSRecord.parse(raw_query)
+        qname = str(req.q.qname).rstrip(".").lower()
+        rep = req.reply()
+        rep.header.ra = 1
+        if qname == "sneaky-alias.example.test":
+            # Gia lap CNAME cloaking tro bi mat toi www.facebook.com.
+            rep.add_answer(RR(req.q.qname, QTYPE.CNAME, rdata=CNAME("www.facebook.com."), ttl=60))
+            rep.add_answer(RR("www.facebook.com.", QTYPE.A, rdata=A("157.240.1.35"), ttl=60))
+        else:
+            rep.add_answer(RR(req.q.qname, QTYPE.A, rdata=A("192.0.2.10"), ttl=60))
+        return rep.pack()
+
+    engine = DNSFilterEngine(
+        device_id="dev_01",
+        policy=DNSPolicy.from_policy_dict(
+            {
+                "policy_id": "pol_dns_ac",
+                "policy_version": 5,
+                "child_id": "ch_01",
+                "set_by": "Mẹ",
+                "domain_rules": {
+                    "blocked": ["facebook.com", "tiktok.com", "youtube.com", "111.gov.vn"],
+                    "allowed": ["wikipedia.org", "dns.google"],
+                    "blocked_categories": [],
+                },
+                "exempt": ["school.example.edu.vn", "111.gov.vn"],
+                "safesearch": True,
+                "block_doh": True,
+            }
+        ),
+        upstream_forward_fn=fake_upstream,
+        on_block=blocks.append,
+        on_event=events.append,
+    )
+
+    # 1. Chinh xac, viet hoa, dau cham cuoi, subdomain, alias dong hanh -> deu bi chan NXDOMAIN.
+    evasion_domains = [
+        "facebook.com",
+        "FaCeBoOk.CoM.",
+        "www.facebook.com",
+        "m.facebook.com",
+        "fb.com",
+        "m.me",
+        "static.xx.fbcdn.net",
+        "tiktok.com",
+        "vm.tiktok.com",
+        "api16.tiktokv.com",
+        "p16-sign.tiktokcdn.com",
+        "youtu.be",
+        "r1.googlevideo.com",
+        "dns.google",
+        "cloudflare-dns.com",
+        "use-application-dns.net",
+    ]
+    for dom in evasion_domains:
+        for qtype in ("A", "AAAA", "HTTPS"):
+            pkt = DNSRecord.question(dom, qtype).pack()
+            reply = DNSRecord.parse(engine.handle_dns_packet(pkt))
+            assert reply.header.rcode == RCODE.NXDOMAIN, f"{dom} ({qtype}) must be blocked"
+
+    # 2. CNAME cloaking tro toi www.facebook.com phai bi de thanh NXDOMAIN!
+    cloaked_pkt = DNSRecord.question("sneaky-alias.example.test", "A").pack()
+    cloaked_reply = DNSRecord.parse(engine.handle_dns_packet(cloaked_pkt))
+    assert cloaked_reply.header.rcode == RCODE.NXDOMAIN
+    assert any(b["subject"] == "facebook.com" and "CNAME" in b["reason"] for b in blocks)
+
+    # 3. Mien chan vinh vien 111.gov.vn va truong hoc van LUON duoc phep du bo me lo them vao blocked.
+    for safe_dom in ("111.gov.vn", "school.example.edu.vn", "wikipedia.org"):
+        pkt = DNSRecord.question(safe_dom, "A").pack()
+        reply = DNSRecord.parse(engine.handle_dns_packet(pkt))
+        assert reply.header.rcode == RCODE.NOERROR
+
+
+def test_windows_dns_hardening_hosts_registry_and_firewall_apply_and_restore(
+    tmp_path: Path,
+) -> None:
+    """Kiem tra bat/go sach se Registry DoH, Firewall IPv6/DoH/DoT va khoi hosts DoH."""
+    cmds: list[list[str]] = []
+
+    def fake_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        cmds.append(list(args))
+        return _ok_proc()
+
+    assert apply_browser_doh_disable(runner=fake_runner) is True
+    assert any("CocCoc" in " ".join(c) and "BuiltInDnsClientEnabled" in c for c in cmds)
+    assert any("Edge" in " ".join(c) and "DnsOverHttpsMode" in c for c in cmds)
+    assert any("Firefox" in " ".join(c) and "Locked" in c for c in cmds)
+
+    assert restore_browser_doh_policies(runner=fake_runner) is True
+    assert any(c[:2] == ["reg", "delete"] for c in cmds)
+
+    fw_cmds: list[list[str]] = []
+
+    def fw_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        fw_cmds.append(list(args))
+        return _ok_proc()
+
+    assert apply_dns_firewall_guard(runner=fw_runner) is True
+    assert any("OGK-DNS-Guard-Block-IPv6-DNS-UDP" in " ".join(c) for c in fw_cmds)
+    assert any("OGK-DNS-Guard-Block-Public-DoH-TCP443" in " ".join(c) for c in fw_cmds)
+    assert remove_dns_firewall_guard(runner=fw_runner) is True
+
+    # Tep hosts giu nguyen noi dung nguoi dung va go sach khi dung Agent.
+    fake_hosts = tmp_path / "hosts"
+    fake_hosts.write_text("127.0.0.1 my-local-app.test\n", encoding="utf-8")
+    assert sync_hosts_doh_block(sorted(DOH_BLOCK_DOMAINS), hosts_path=fake_hosts) is True
+    updated = fake_hosts.read_text(encoding="utf-8")
+    assert "127.0.0.1 my-local-app.test" in updated
+    assert "0.0.0.0 dns.google" in updated
+    assert ":: cloudflare-dns.com" in updated
+
+    assert clear_hosts_managed_block(hosts_path=fake_hosts) is True
+    restored = fake_hosts.read_text(encoding="utf-8")
+    assert restored == "127.0.0.1 my-local-app.test\n"
+
+
+def test_lock_overlay_mode_defers_os_lock_when_tray_alive_and_falls_back_if_tray_dead(
+    tmp_path: Path,
+) -> None:
+    """Che do overlay nhuong man hinh khoa cho Tray (co nut Xin them gio), nhung fallback OS neu Tray chet."""
+    mono = [100.0]
+    os_locks: list[float] = []
+    core = OGKAgentCore(
+        AgentConfig(
+            device_id="dev_01",
+            data_dir=tmp_path,
+            local_token="tok-overlay-test-123",
+            enable_ipc=False,
+            enable_dns_proxy=False,
+            enforce_tray_presence=False,
+            lock_mode="overlay",
+            tray_heartbeat_timeout_sec=15.0,
+        ),
+        monotonic_fn=lambda: mono[0],
+        lock_workstation_fn=lambda: os_locks.append(mono[0]) or True,
+    )
+
+    # 1. Tray dang hoat dong -> lenh lock chuyen state="locked" va KHONG goi Win+L OS lock.
+    core.mark_tray_seen()
+    core.handle_command({"id": "cmd_ov_1", "cmd": "lock", "set_by": "Mẹ"})
+    status = core.get_local_status()
+    assert status["state"] == "locked"
+    assert status["lock_mode"] == "overlay"
+    assert status["last_block"]["set_by"] == "Mẹ"
+    assert len(os_locks) == 0
+
+    # Vong lap thuc thi van giu locked ma khong da ra Win+L khi Tray dang song.
+    mono[0] += 4.0
+    core.mark_tray_seen()
+    core.step_enforcement()
+    assert len(os_locks) == 0
+
+    # 2. Neu tre tat Tray (mat ket noi qua 15s) -> tu dong fallback sang OS LockWorkStation!
+    mono[0] += 20.0
+    core.step_enforcement()
+    assert len(os_locks) == 1
+
+    # 3. Phu huynh bam Mo khoa -> quay ve active ngay.
+    core.handle_command({"id": "cmd_ov_2", "cmd": "unlock", "set_by": "Mẹ"})
+    assert core.get_local_status()["state"] == "active"

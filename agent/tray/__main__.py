@@ -22,7 +22,7 @@ from agent.tray.l3 import (
     idle_seconds,
     lock_workstation,
 )
-from agent.tray.l5 import install_request_ui
+from agent.tray.l5 import SendResult, install_request_ui, request_payload, send_child_request
 
 LOGGER = logging.getLogger(__name__)
 WELCOME = "Ứng dụng đồng hành OGK đang chạy để hỗ trợ em quản lý thời gian"
@@ -153,6 +153,324 @@ def _show_styled_popup(
         cursor="hand2",
     )
     btn.pack(anchor="e")
+
+
+class _LockOverlay:
+    """Man hinh khoa toan man hinh co nut 'Xin them thoi gian' (giu khoa den khi bo me mo)."""
+
+    def __init__(
+        self,
+        root: Any,
+        *,
+        font_family: str,
+        on_open_transparency: Callable[[], None],
+    ) -> None:
+        self._root = root
+        self._font = font_family
+        self._on_open_transparency = on_open_transparency
+        self._win: Any = None
+        self._heading_var: Any = None
+        self._reason_var: Any = None
+        self._author_var: Any = None
+        self._status_var: Any = None
+        self._status_lbl: Any = None
+        self._send_btn: Any = None
+        self._note_box: Any = None
+        self._pending = False
+        self._active = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._active and self._win is not None and bool(self._win.winfo_exists())
+
+    def show(self, block: dict[str, Any] | None) -> None:
+        import tkinter as tk
+
+        reason = str((block or {}).get("reason") or "Đã hết thời gian sử dụng hôm nay")
+        set_by = str((block or {}).get("set_by") or "Phụ huynh")
+        is_manual = "phụ huynh" in reason.lower() or "khóa máy ngay" in reason.lower()
+        heading = "Phụ huynh đã tạm khóa máy" if is_manual else "Đã hết giờ sử dụng máy"
+
+        if self.is_active:
+            self._heading_var.set(heading)
+            self._reason_var.set(f"Lý do: {reason}")
+            self._author_var.set(f"Ai đặt luật: {set_by}")
+            self._enforce_topmost()
+            return
+
+        win = tk.Toplevel(self._root)
+        win.title("OGK · Hết giờ sử dụng máy")
+        win.configure(bg="#19382d")
+        win.attributes("-fullscreen", True)
+        win.attributes("-topmost", True)
+        # Chan nut X, Escape va Alt+F4 khi may dang trong trang thai khoa.
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+        win.bind("<Escape>", lambda _e: "break")
+        win.bind("<Alt-F4>", lambda _e: "break")
+
+        outer = tk.Frame(win, bg="#19382d")
+        outer.place(relx=0.5, rely=0.5, anchor="center")
+
+        card = tk.Frame(
+            outer,
+            bg=_THEME["surface"],
+            highlightbackground="#7aa894",
+            highlightthickness=2,
+            padx=36,
+            pady=30,
+        )
+        card.pack()
+
+        tk.Label(
+            card,
+            text="OGK · ĐỒNG HÀNH QUẢN LÝ THỜI GIAN",
+            bg=_THEME["danger_bg"],
+            fg=_THEME["danger_fg"],
+            font=(self._font, 9, "bold"),
+            padx=12,
+            pady=4,
+        ).pack(anchor="w")
+
+        self._heading_var = tk.StringVar(value=heading)
+        tk.Label(
+            card,
+            textvariable=self._heading_var,
+            bg=_THEME["surface"],
+            fg=_THEME["ink"],
+            font=(self._font, 22, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(14, 6))
+
+        tk.Label(
+            card,
+            text=(
+                "Máy sẽ tiếp tục giữ màn hình khóa cho đến khi Bố/Mẹ bấm Mở khóa "
+                "hoặc đồng ý cộng thêm thời gian."
+            ),
+            bg=_THEME["surface"],
+            fg=_THEME["muted"],
+            font=(self._font, 10),
+            wraplength=500,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 14))
+
+        info_box = tk.Frame(
+            card,
+            bg=_THEME["warn_bg"],
+            highlightbackground="#e2c28b",
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        info_box.pack(fill="x", pady=(0, 18))
+        self._reason_var = tk.StringVar(value=f"Lý do: {reason}")
+        self._author_var = tk.StringVar(value=f"Ai đặt luật: {set_by}")
+        tk.Label(
+            info_box,
+            textvariable=self._reason_var,
+            bg=_THEME["warn_bg"],
+            fg=_THEME["ink"],
+            font=(self._font, 11, "bold"),
+            wraplength=470,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            info_box,
+            textvariable=self._author_var,
+            bg=_THEME["warn_bg"],
+            fg=_THEME["warn_fg"],
+            font=(self._font, 10, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(4, 0))
+
+        # Khu vuc xin them thoi gian ngay tren man hinh khoa.
+        req_box = tk.Frame(
+            card,
+            bg=_THEME["bg"],
+            highlightbackground=_THEME["line"],
+            highlightthickness=1,
+            padx=18,
+            pady=16,
+        )
+        req_box.pack(fill="x", pady=(0, 14))
+        tk.Label(
+            req_box,
+            text="Cần thêm thời gian để học bài? Em gửi lời nhắn cho Bố/Mẹ ngay tại đây:",
+            bg=_THEME["bg"],
+            fg=_THEME["ink"],
+            font=(self._font, 10, "bold"),
+            wraplength=470,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        chips = tk.Frame(req_box, bg=_THEME["bg"])
+        chips.pack(fill="x", pady=(0, 8))
+        note_box = tk.Text(
+            req_box,
+            width=54,
+            height=3,
+            wrap="word",
+            font=(self._font, 10),
+            bg=_THEME["surface"],
+            fg=_THEME["ink"],
+            relief="solid",
+            bd=1,
+            padx=8,
+            pady=6,
+        )
+
+        def _pick(text_val: str) -> None:
+            note_box.delete("1.0", "end")
+            note_box.insert("1.0", text_val)
+
+        for preset in (
+            "Em đang làm bài tập, xin thêm 15 phút ạ",
+            "Em cần thêm giờ học trực tuyến",
+            "Em sắp hoàn thành bài rồi ạ",
+        ):
+            tk.Button(
+                chips,
+                text=preset,
+                command=lambda t=preset: _pick(t),
+                bg=_THEME["soft"],
+                fg=_THEME["ink"],
+                activebackground=_THEME["soft_hover"],
+                font=(self._font, 9),
+                relief="flat",
+                bd=0,
+                padx=10,
+                pady=4,
+                cursor="hand2",
+                anchor="w",
+            ).pack(fill="x", pady=2)
+
+        note_box.pack(fill="x", pady=(2, 10))
+        self._note_box = note_box
+
+        self._status_var = tk.StringVar(value="")
+        self._status_lbl = tk.Label(
+            req_box,
+            textvariable=self._status_var,
+            bg=_THEME["bg"],
+            fg=_THEME["muted"],
+            font=(self._font, 9, "bold"),
+            wraplength=470,
+            justify="left",
+            anchor="w",
+            padx=8,
+            pady=4,
+        )
+        self._status_lbl.pack(fill="x", pady=(0, 8))
+
+        self._send_btn = tk.Button(
+            req_box,
+            text="Gửi yêu cầu xin thêm thời gian",
+            command=self._submit_request,
+            bg=_THEME["primary"],
+            fg="#fffefb",
+            activebackground=_THEME["primary_hover"],
+            activeforeground="#fffefb",
+            font=(self._font, 11, "bold"),
+            relief="flat",
+            bd=0,
+            pady=11,
+            cursor="hand2",
+        )
+        self._send_btn.pack(fill="x")
+
+        tk.Button(
+            card,
+            text="Ứng dụng này ghi nhận gì về em?",
+            command=self._on_open_transparency,
+            bg=_THEME["surface"],
+            fg=_THEME["primary"],
+            activebackground=_THEME["soft"],
+            font=(self._font, 9),
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+        ).pack(anchor="e")
+
+        self._win = win
+        self._active = True
+        self._pending = False
+        self._enforce_topmost()
+        self._schedule_keep_top()
+
+    def _submit_request(self) -> None:
+        if self._pending or not self.is_active:
+            return
+        raw_note = self._note_box.get("1.0", "end-1c")
+        try:
+            payload = request_payload("more_time", "", raw_note)
+        except ValueError as err:
+            self._status_lbl.configure(bg=_THEME["danger_bg"], fg=_THEME["danger_fg"])
+            self._status_var.set(str(err))
+            return
+
+        self._pending = True
+        self._send_btn.configure(state="disabled")
+        self._status_lbl.configure(bg=_THEME["soft"], fg=_THEME["ink"])
+        self._status_var.set("Đang gửi yêu cầu xin thêm thời gian tới Bố/Mẹ…")
+        q: queue.Queue[SendResult] = queue.Queue(maxsize=1)
+
+        def worker() -> None:
+            q.put(send_child_request(**payload))
+
+        def done() -> None:
+            if not self.is_active:
+                self._pending = False
+                return
+            try:
+                res = q.get_nowait()
+            except queue.Empty:
+                self._win.after(100, done)
+                return
+            self._pending = False
+            if res.ok:
+                self._status_lbl.configure(bg=_THEME["ok_bg"], fg=_THEME["ok_fg"])
+                self._status_var.set(
+                    "Đã gửi yêu cầu tới Bố/Mẹ! Khi Bố/Mẹ bấm Đồng ý hoặc Mở khóa, "
+                    "màn hình sẽ tự mở lại."
+                )
+            else:
+                self._status_lbl.configure(bg=_THEME["danger_bg"], fg=_THEME["danger_fg"])
+                self._status_var.set(res.message)
+                self._send_btn.configure(state="normal")
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._win.after(100, done)
+
+    def _enforce_topmost(self) -> None:
+        if not self.is_active:
+            return
+        try:
+            self._win.deiconify()
+            self._win.attributes("-fullscreen", True)
+            self._win.attributes("-topmost", True)
+            self._win.lift()
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("[L3][agent] Lock overlay lift skipped")
+
+    def _schedule_keep_top(self) -> None:
+        if not self.is_active:
+            return
+        self._enforce_topmost()
+        self._win.after(800, self._schedule_keep_top)
+
+    def hide(self) -> None:
+        self._active = False
+        self._pending = False
+        if self._win is not None:
+            try:
+                if self._win.winfo_exists():
+                    self._win.destroy()
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("[L3][agent] Lock overlay destroy skipped")
+            self._win = None
 
 
 def show_session(icon: TrayIcon) -> None:
@@ -359,6 +677,12 @@ def show_session(icon: TrayIcon) -> None:
     )
     info_btn.pack(fill="x")
 
+    lock_overlay = _LockOverlay(
+        root,
+        font_family=font_family,
+        on_open_transparency=open_transparency,
+    )
+
     tk.Label(
         main,
         text="Bấm dấu X để thu gọn xuống khay hệ thống · Nhấp biểu tượng OGK ở góc màn hình để mở lại.",
@@ -503,16 +827,33 @@ def show_session(icon: TrayIcon) -> None:
                 hero_text.set("Đang tạm khóa")
                 hero_label.configure(fg=_THEME["danger_fg"])
                 sub_text.set("Nhờ bố mẹ bấm Mở khóa hoặc +15 phút trên trang quản lý.")
-            elif rem_min == 0:
-                hero_text.set(label)
-                hero_label.configure(fg=_THEME["warn_fg"])
-                sub_text.set("Hãy lưu bài làm của em ngay nhé!")
+                if status.get("lock_mode", "overlay") != "os":
+                    lock_overlay.show(block)
             else:
-                hero_text.set(format_remaining_display(rem_min, state_val))
-                hero_label.configure(fg=_THEME["warn_fg"] if rem_min <= 10 else _THEME["primary"])
-                sub_text.set(
-                    "OGK chỉ đếm giờ khi em đang sử dụng máy (nghỉ quá 5 phút sẽ tạm dừng)."
-                )
+                if lock_overlay.is_active:
+                    lock_overlay.hide()
+                    root.deiconify()
+                    root.lift()
+                    _show_styled_popup(
+                        root,
+                        "OGK · Đã mở khóa",
+                        "Máy đã được mở khóa lại!",
+                        "Bố/Mẹ đã mở khóa hoặc cộng thêm thời gian cho em. Chúc em học tập vui vẻ nhé!",
+                        tone="ok",
+                        font_family=font_family,
+                    )
+                if rem_min == 0:
+                    hero_text.set(label)
+                    hero_label.configure(fg=_THEME["warn_fg"])
+                    sub_text.set("Hãy lưu bài làm của em ngay nhé!")
+                else:
+                    hero_text.set(format_remaining_display(rem_min, state_val))
+                    hero_label.configure(
+                        fg=_THEME["warn_fg"] if rem_min <= 10 else _THEME["primary"]
+                    )
+                    sub_text.set(
+                        "OGK chỉ đếm giờ khi em đang sử dụng máy (nghỉ quá 5 phút sẽ tạm dừng)."
+                    )
 
             update_progress(latest_used_sec, rem_min, state_val)
 
@@ -541,7 +882,7 @@ def show_session(icon: TrayIcon) -> None:
                     "Biểu tượng OGK luôn hiện. Em và bố mẹ xem cùng một báo cáo và nhật ký đổi luật.",
                 )
 
-            if block and block != last_block:
+            if block and block != last_block and not lock_overlay.is_active:
                 _show_styled_popup(
                     root,
                     "OGK · Vì sao bị chặn?",
@@ -553,7 +894,10 @@ def show_session(icon: TrayIcon) -> None:
                 LOGGER.info("[L3][agent] Block explanation displayed")
             last_block = block
             if should_lock:
-                lock_workstation()
+                if status.get("lock_mode", "overlay") == "os":
+                    lock_workstation()
+                else:
+                    lock_overlay.show(block)
                 countdown.locked = True
                 LOGGER.info("[L3][agent] User session lock requested")
         except Exception:  # noqa: BLE001 - L3 UI boundary keeps the child informed

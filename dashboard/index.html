@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>OGK · Đồng hành cùng gia đình</title>
     <link rel="stylesheet" href="styles.css">
+    <script src="vendor/chart.umd.min.js" defer></script>
     <script src="ping.js" defer></script>
     <script src="app.js" defer></script>
   </head>
@@ -61,10 +62,81 @@
       </section>
 
       <section id="family-section" hidden>
+        <section id="family-overview" class="panel overview-panel" aria-labelledby="overview-title">
+          <div class="section-heading overview-head">
+            <div>
+              <h2 id="overview-title">Tổng quan thời gian của con</h2>
+              <p>Theo dõi trực quan trạng thái máy trẻ, biểu đồ thời gian xem và trang web truy cập nhiều nhất.</p>
+            </div>
+            <div class="overview-actions">
+              <select id="family-range" aria-label="Khoảng thời gian biểu đồ">
+                <option value="day">Hôm nay</option>
+                <option value="week">Tuần này</option>
+              </select>
+              <label class="auto-refresh-toggle">
+                <input id="family-auto-refresh" type="checkbox" checked> Tự cập nhật 10s
+              </label>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Trạng thái máy trẻ</span>
+              <strong id="kpi-state" class="kpi-value">Chưa có thiết bị</strong>
+              <span id="kpi-state-sub" class="kpi-sub">Đang chờ tín hiệu nhịp tim</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Thời gian đã dùng</span>
+              <strong id="kpi-time" class="kpi-value">0.0 phút</strong>
+              <span id="kpi-time-sub" class="kpi-sub">Hạn mức: -- phút</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Số lần bị chặn</span>
+              <strong id="kpi-blocked" class="kpi-value">0 lần</strong>
+              <span class="kpi-sub">Ứng dụng &amp; tên miền theo luật</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Yêu cầu của con</span>
+              <strong id="kpi-requests" class="kpi-value">0 đang chờ</strong>
+              <a class="kpi-link" href="reports.html#commands-panel">Xem &amp; phản hồi →</a>
+            </div>
+          </div>
+
+          <div class="quick-control-bar">
+            <span class="quick-control-label">Điều khiển nhanh máy của con:</span>
+            <div class="quick-control-buttons">
+              <button id="quick-lock" type="button" class="danger-soft" disabled>Khóa máy ngay</button>
+              <button id="quick-unlock" type="button" class="secondary" disabled>Mở khóa</button>
+              <button id="quick-add-time" type="button" disabled>+15 phút</button>
+            </div>
+            <p id="quick-cmd-status" class="field-help" role="status" aria-live="polite"></p>
+          </div>
+
+          <div class="overview-analytics">
+            <div class="analytics-card">
+              <h3>Biểu đồ thời gian sử dụng</h3>
+              <div class="chart-frame chart-frame-compact">
+                <canvas id="family-usage-chart" role="img" aria-label="Biểu đồ thời gian sử dụng của trẻ"></canvas>
+              </div>
+              <p id="family-chart-note" class="field-help"></p>
+            </div>
+            <div class="analytics-card">
+              <h3>Trang web truy cập nhiều nhất</h3>
+              <ul id="family-top-domains" class="bar-list">
+                <li class="field-help">Chưa có dữ liệu truy vấn tên miền.</li>
+              </ul>
+              <h3 class="sub-ranking-title">Ứng dụng dùng nhiều nhất</h3>
+              <ul id="family-top-apps" class="bar-list">
+                <li class="field-help">Chưa có dữ liệu ứng dụng.</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
         <div class="family-grid">
         <div class="panel devices-panel">
           <div class="section-heading">
-            <div><h2>Thiết bị đã ghép</h2><p>Trạng thái được cập nhật mỗi phút theo nhịp tim của thiết bị.</p></div>
+            <div><h2>Thiết bị đã ghép</h2><p>Trạng thái được cập nhật liên tục theo nhịp tim của thiết bị.</p></div>
             <button id="refresh-devices" class="secondary" type="button">Làm mới</button>
           </div>
           <ul id="device-list" class="device-list"></ul>
@@ -78,25 +150,49 @@
             </div>
             <button type="submit">Thêm hồ sơ</button>
           </form>
-          <label for="child-select">Chọn hồ sơ để ghép máy</label>
+          <label for="child-select">Chọn hồ sơ đang quản lý / ghép máy</label>
           <select id="child-select"></select>
         </div>
 
         <div class="panel">
-          <h2>Thêm thiết bị</h2>
-          <p>Tạo mã rồi nhập mã này trên ứng dụng OGK ở máy của trẻ. Mã chỉ có hiệu lực trong 10 phút.</p>
+          <h2>Thêm thiết bị (ghép 2 máy)</h2>
+          <p>Tạo mã 8 ký tự rồi copy 3 lệnh bên dưới chạy trên PowerShell máy Windows của trẻ. Mã có hiệu lực 10 phút.</p>
           <button id="pair-button" type="button" disabled>Tạo mã ghép đôi</button>
           <div id="pair-result" class="pair-result" hidden>
             <p>Mã ghép đôi</p>
             <strong id="pair-code" class="pair-code"></strong>
             <p id="pair-countdown" role="timer"></p>
+            <div id="pair-commands" class="pair-commands" hidden>
+              <p class="pair-cmd-heading">Lệnh chạy nhanh trên máy Windows của trẻ (copy dán vào PowerShell):</p>
+              <div class="pair-cmd-item">
+                <div class="pair-cmd-top">
+                  <span>1. Ghép đôi thiết bị (chạy 1 lần)</span>
+                  <button type="button" class="secondary copy-cmd-btn" data-copy-target="pair-cmd-enroll">Sao chép</button>
+                </div>
+                <pre id="pair-cmd-enroll" class="cmd-block"></pre>
+              </div>
+              <div class="pair-cmd-item">
+                <div class="pair-cmd-top">
+                  <span>2. Chạy lõi Agent (PowerShell quyền Administrator)</span>
+                  <button type="button" class="secondary copy-cmd-btn" data-copy-target="pair-cmd-agent">Sao chép</button>
+                </div>
+                <pre id="pair-cmd-agent" class="cmd-block"></pre>
+              </div>
+              <div class="pair-cmd-item">
+                <div class="pair-cmd-top">
+                  <span>3. Mở giao diện máy trẻ (PowerShell thứ 2)</span>
+                  <button type="button" class="secondary copy-cmd-btn" data-copy-target="pair-cmd-tray">Sao chép</button>
+                </div>
+                <pre id="pair-cmd-tray" class="cmd-block"></pre>
+              </div>
+            </div>
           </div>
         </div>
 
         </div>
         <div class="quick-links">
-          <p><a href="policy.html">Cấu hình luật và xem nhật ký thay đổi →</a></p>
-          <p><a href="reports.html">Báo cáo sử dụng và đồng hành cùng con →</a></p>
+          <p><a href="policy.html">Cấu hình luật, chặn web/app và lịch 7×48 →</a></p>
+          <p><a href="reports.html">Xem báo cáo chi tiết, phản hồi yêu cầu và xóa dữ liệu →</a></p>
         </div>
       </section>
       <section class="panel diagnostics" aria-labelledby="ping-title">

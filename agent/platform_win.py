@@ -997,6 +997,276 @@ def ensure_all_interfaces_loopback_dns(
     return results
 
 
+# ----------------------------------------------------------------------
+# 6. Gia co chong vuot loc DNS (DoH Registry, Firewall IPv6/DoH/DoT, hosts)
+# ----------------------------------------------------------------------
+
+_BROWSER_DOH_REG_KEYS: tuple[str, ...] = (
+    r"HKLM\SOFTWARE\Policies\Google\Chrome",
+    r"HKLM\SOFTWARE\Policies\Microsoft\Edge",
+    r"HKLM\SOFTWARE\Policies\CocCoc\Browser",
+    r"HKLM\SOFTWARE\Policies\BraveSoftware\Brave",
+)
+_FIREFOX_DOH_REG_KEY = r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"
+
+_OGK_FIREWALL_RULES: tuple[tuple[str, list[str]], ...] = (
+    (
+        "OGK-DNS-Guard-Block-IPv6-DNS-UDP",
+        [
+            "protocol=UDP",
+            "remoteport=53",
+            "remoteip=2000::/3,fe80::/10,fc00::/7",
+        ],
+    ),
+    (
+        "OGK-DNS-Guard-Block-IPv6-DNS-TCP",
+        [
+            "protocol=TCP",
+            "remoteport=53",
+            "remoteip=2000::/3,fe80::/10,fc00::/7",
+        ],
+    ),
+    (
+        "OGK-DNS-Guard-Block-DoT-TCP853",
+        ["protocol=TCP", "remoteport=853"],
+    ),
+    (
+        "OGK-DNS-Guard-Block-DoQ-UDP853",
+        ["protocol=UDP", "remoteport=853"],
+    ),
+    (
+        "OGK-DNS-Guard-Block-Public-DoH-TCP443",
+        [
+            "protocol=TCP",
+            "remoteport=443",
+            (
+                "remoteip=1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9,149.112.112.112,"
+                "208.67.222.222,208.67.220.220,94.140.14.14,94.140.15.15,"
+                "2606:4700:4700::1111,2606:4700:4700::1001,"
+                "2001:4860:4860::8888,2001:4860:4860::8844,2620:fe::fe,2620:fe::9"
+            ),
+        ],
+    ),
+    (
+        "OGK-DNS-Guard-Block-Public-DoH-UDP443",
+        [
+            "protocol=UDP",
+            "remoteport=443",
+            (
+                "remoteip=1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9,149.112.112.112,"
+                "208.67.222.222,208.67.220.220,94.140.14.14,94.140.15.15,"
+                "2606:4700:4700::1111,2606:4700:4700::1001,"
+                "2001:4860:4860::8888,2001:4860:4860::8844,2620:fe::fe,2620:fe::9"
+            ),
+        ],
+    ),
+    (
+        "OGK-DNS-Guard-Block-Alt-IPv4-DNS",
+        [
+            "protocol=UDP",
+            "remoteport=53",
+            (
+                "remoteip=8.8.8.8,8.8.4.4,9.9.9.9,149.112.112.112,"
+                "208.67.222.222,208.67.220.220,94.140.14.14,94.140.15.15"
+            ),
+        ],
+    ),
+)
+
+_HOSTS_BEGIN = "# BEGIN OGK MANAGED BLOCK"
+_HOSTS_END = "# END OGK MANAGED BLOCK"
+
+
+def apply_browser_doh_disable(*, runner: CommandRunner | None = None) -> bool:
+    """Tat DNS-over-HTTPS va BuiltInDnsClient tren Chrome, Edge, Coc Coc, Brave, Firefox.
+
+    Ly do bao mat (M3 / F-05): Ngan trinh duyet tu giai ma DNS qua cong 443 bo qua
+    OGK DNS Proxy cuc bo ``127.0.0.1:53``.
+    """
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    ok_all = True
+    for reg_key in _BROWSER_DOH_REG_KEYS:
+        r1 = exec_fn(
+            ["reg", "add", reg_key, "/v", "DnsOverHttpsMode", "/t", "REG_SZ", "/d", "off", "/f"]
+        )
+        r2 = exec_fn(
+            [
+                "reg",
+                "add",
+                reg_key,
+                "/v",
+                "BuiltInDnsClientEnabled",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "0",
+                "/f",
+            ]
+        )
+        ok_all = ok_all and r1.returncode == 0 and r2.returncode == 0
+    rf1 = exec_fn(
+        ["reg", "add", _FIREFOX_DOH_REG_KEY, "/v", "Enabled", "/t", "REG_DWORD", "/d", "0", "/f"]
+    )
+    rf2 = exec_fn(
+        ["reg", "add", _FIREFOX_DOH_REG_KEY, "/v", "Locked", "/t", "REG_DWORD", "/d", "1", "/f"]
+    )
+    ok_all = ok_all and rf1.returncode == 0 and rf2.returncode == 0
+    if ok_all:
+        LOGGER.info("[L3][agent ] Disabled browser DoH & BuiltInDnsClient policies")
+    return ok_all
+
+
+def restore_browser_doh_policies(*, runner: CommandRunner | None = None) -> bool:
+    """Go cac khoa Registry DoH do OGK dat khi Agent dung sach se."""
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    for reg_key in _BROWSER_DOH_REG_KEYS:
+        exec_fn(["reg", "delete", reg_key, "/v", "DnsOverHttpsMode", "/f"])
+        exec_fn(["reg", "delete", reg_key, "/v", "BuiltInDnsClientEnabled", "/f"])
+    exec_fn(["reg", "delete", _FIREFOX_DOH_REG_KEY, "/v", "Enabled", "/f"])
+    exec_fn(["reg", "delete", _FIREFOX_DOH_REG_KEY, "/v", "Locked", "/f"])
+    LOGGER.info("[L3][agent ] Restored browser DoH policies")
+    return True
+
+
+def apply_dns_firewall_guard(*, runner: CommandRunner | None = None) -> bool:
+    """Them luat Windows Firewall chan ro ri IPv6 DNS, DoT/DoQ (853) va DoH IPs (443).
+
+    Ly do bao mat (M3 / F-05): Tren mang Wi-Fi/Hotspot co IPv6 (vi du 2401:d800::),
+    trinh duyet thuong di vong qua IPv6 DNS cua nha mang hoac DoH cong 443 toi
+    1.1.1.1/8.8.8.8. Chan cac duong vong nay ma KHONG chan upstream IPv4 1.1.1.1:53
+    cua OGK giup 100% truy van phai di qua OGK DNS Proxy.
+    """
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    remove_dns_firewall_guard(runner=exec_fn)
+    ok_all = True
+    for name, extra_args in _OGK_FIREWALL_RULES:
+        cmd = [
+            "netsh",
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            f"name={name}",
+            "dir=out",
+            "action=block",
+            *extra_args,
+        ]
+        res = exec_fn(cmd)
+        if res.returncode != 0:
+            ok_all = False
+            LOGGER.warning(
+                "[L3][agent ] Failed adding firewall rule %s: %s", name, res.stderr or res.stdout
+            )
+    if ok_all:
+        LOGGER.info(
+            "[L3][agent ] Applied %d OGK DNS Firewall Guard rules", len(_OGK_FIREWALL_RULES)
+        )
+    return ok_all
+
+
+def remove_dns_firewall_guard(*, runner: CommandRunner | None = None) -> bool:
+    """Xoa sach cac luat Windows Firewall ``OGK-DNS-Guard-*`` khi Agent dung."""
+    if sys.platform != "win32" and runner is None:
+        return True
+    exec_fn = runner or _default_command_runner
+    for name, _ in _OGK_FIREWALL_RULES:
+        exec_fn(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={name}"])
+    return True
+
+
+def _default_windows_hosts_path() -> Path:
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    return Path(sys_root) / "System32" / "drivers" / "etc" / "hosts"
+
+
+def _strip_ogk_hosts_block(content: str) -> str:
+    lines = content.splitlines()
+    kept: list[str] = []
+    inside = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == _HOSTS_BEGIN:
+            inside = True
+            continue
+        if stripped == _HOSTS_END:
+            inside = False
+            continue
+        if not inside:
+            kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return ("\n".join(kept) + "\n") if kept else ""
+
+
+def sync_hosts_doh_block(
+    doh_domains: Sequence[str],
+    *,
+    hosts_path: Path | None = None,
+) -> bool:
+    """Ghi khoi chan ten mien DoH trong tep hosts (khong cham dong cua nguoi dung).
+
+    Chi chan cac ten mien DoH (vd dns.google, cloudflare-dns.com) de ep trinh duyet
+    quay ve hoi OGK DNS Proxy 127.0.0.1:53 (giu nguyen luong log va popup chan web).
+    """
+    if sys.platform != "win32" and hosts_path is None:
+        return True
+    target = hosts_path or _default_windows_hosts_path()
+    try:
+        existing = target.read_text(encoding="utf-8", errors="ignore") if target.exists() else ""
+        cleaned = _strip_ogk_hosts_block(existing)
+        safe_domains = sorted(
+            {
+                d.strip().lower().rstrip(".")
+                for d in doh_domains
+                if isinstance(d, str)
+                and d.strip()
+                and all(ch in "abcdefghijklmnopqrstuvwxyz0123456789.-" for ch in d.strip().lower())
+            }
+        )
+        block_lines = [_HOSTS_BEGIN]
+        for dom in safe_domains:
+            block_lines.append(f"0.0.0.0 {dom}")
+            block_lines.append(f":: {dom}")
+        block_lines.append(_HOSTS_END)
+        new_text = (
+            cleaned
+            + ("\n" if cleaned and not cleaned.endswith("\n") else "")
+            + "\n".join(block_lines)
+            + "\n"
+        )
+        target.write_text(new_text, encoding="utf-8")
+        LOGGER.info("[L3][agent ] Synced %d DoH block entries to hosts file", len(safe_domains))
+        return True
+    except OSError as exc:
+        LOGGER.warning("[L3][agent ] Could not update hosts file %s: %s", target, exc)
+        return False
+
+
+def clear_hosts_managed_block(*, hosts_path: Path | None = None) -> bool:
+    """Xoa khoi ``# BEGIN OGK MANAGED BLOCK`` khoi tep hosts khi Agent dung."""
+    if sys.platform != "win32" and hosts_path is None:
+        return True
+    target = hosts_path or _default_windows_hosts_path()
+    try:
+        if not target.exists():
+            return True
+        existing = target.read_text(encoding="utf-8", errors="ignore")
+        if _HOSTS_BEGIN not in existing:
+            return True
+        target.write_text(_strip_ogk_hosts_block(existing), encoding="utf-8")
+        LOGGER.info("[L3][agent ] Removed OGK managed block from hosts file")
+        return True
+    except OSError as exc:
+        LOGGER.warning("[L3][agent ] Could not clean hosts file %s: %s", target, exc)
+        return False
+
+
 def launch_tray_in_active_session(
     *,
     local_token: str | None = None,

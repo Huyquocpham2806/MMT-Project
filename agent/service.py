@@ -45,13 +45,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from agent.appctl import AppController
-from agent.dnsproxy import DNSFilterEngine, DNSProxyServer, load_categories_csv
+from agent.dnsproxy import DOH_BLOCK_DOMAINS, DNSFilterEngine, DNSProxyServer, load_categories_csv
 from agent.platform_win import (
     DEFAULT_SERVICE_NAME,
     LOCAL_IPC_HOST,
     LOCAL_IPC_PORT,
     apply_admin_only_acl,
+    apply_browser_doh_disable,
+    apply_dns_firewall_guard,
     apply_local_token_acl,
+    clear_hosts_managed_block,
     configure_service_recovery,
     ensure_all_interfaces_loopback_dns,
     flush_dns_cache,
@@ -67,8 +70,11 @@ from agent.platform_win import (
     launch_tray_in_active_session,
     load_or_create_local_token,
     lock_active_session,
+    remove_dns_firewall_guard,
+    restore_browser_doh_policies,
     restore_interface_dns_dhcp,
     restore_interface_dns_dhcp_ipv6,
+    sync_hosts_doh_block,
     verify_local_token,
 )
 from agent.timekeeper import VALID_EVENT_TYPES, Timekeeper, default_schedule_6_11
@@ -676,6 +682,7 @@ class AgentConfig:
     tray_heartbeat_timeout_sec: float = 15.0
     tray_relaunch_max_attempts: int = 2
     harden_acl: bool = False
+    lock_mode: str = "os"
     ca_cert_path: Path | None = None
     pinned_cert_sha256: str | None = None
 
@@ -1025,14 +1032,38 @@ class OGKAgentCore:
             self._record_event(ev)
 
         if cmd == "lock":
-            self._last_lock_attempt_mono = self._monotonic_fn()
-            self._lock_workstation_fn()
+            now_mono = self._monotonic_fn()
+            self.persist_runtime_state()
+            if self._should_use_os_lock(now_mono):
+                self._last_lock_attempt_mono = now_mono
+                self._lock_workstation_fn()
+            else:
+                LOGGER.info(
+                    "[L5][agent ] Lock overlay active on Tray UI; skipping OS LockWorkStation"
+                )
             self._sync_now_event.set()
         elif cmd in ("unlock", "add_time"):
             self._last_lock_attempt_mono = None
             self.persist_runtime_state()
             self._sync_now_event.set()
         return events
+
+    def _should_use_os_lock(self, now_mono: float) -> bool:
+        """Quyet dinh dung LockWorkStation cua Windows hay nhuong cho man hinh khoa Tray Overlay.
+
+        Khi ``lock_mode == 'overlay'`` va Tray UI dang ket noi binh thuong, Tray hien man hinh
+        khoa toan man hinh co nut 'Xin them thoi gian'. Neu Tray mat ket noi/bi tat, tu dong
+        fallback ve OS LockWorkStation de khong the tat Tray de vuot khoa.
+        """
+        if self.config.lock_mode != "overlay":
+            return True
+        with self._lock:
+            last_seen = self._tray_last_seen_mono
+        tray_alive = (
+            last_seen is not None
+            and (now_mono - last_seen) <= self.config.tray_heartbeat_timeout_sec
+        )
+        return not tray_alive
 
     def persist_runtime_state(self) -> None:
         """Luu trang thai bo dem gio hien tai xuong SQLite WAL cuc bo."""
@@ -1109,7 +1140,9 @@ class OGKAgentCore:
                 block_override = self._recent_enforcement_block
             else:
                 block_override = None
-            return self.timekeeper.get_status(last_block_override=block_override)
+            status_payload = self.timekeeper.get_status(last_block_override=block_override)
+            status_payload["lock_mode"] = self.config.lock_mode
+            return status_payload
 
     def get_transparency_report(self) -> dict[str, Any]:
         """Tra ve payload JSON cho ``GET /transparency`` (CONTRACT.md muc 5 & NT1/NT2)."""
@@ -1316,7 +1349,7 @@ class OGKAgentCore:
             self._record_event(ev)
 
         if tick_result.should_lock_now:
-            if (
+            if self._should_use_os_lock(now_mono) and (
                 self._last_lock_attempt_mono is None
                 or (now_mono - self._last_lock_attempt_mono) >= 3.0
             ):
@@ -1455,7 +1488,11 @@ class OGKAgentCore:
         if self.dns_server is not None:
             self.dns_server.start()
         if self.config.manage_system_dns:
+            apply_browser_doh_disable()
+            apply_dns_firewall_guard()
+            sync_hosts_doh_block(sorted(DOH_BLOCK_DOMAINS))
             self._dns_watchdog_fn(self.config.network_interface)
+            self._flush_dns_fn()
 
         worker_specs: list[tuple[str, Callable[[], None]]] = [
             ("ogk-enforce", self._enforcement_loop),
@@ -1500,6 +1537,9 @@ class OGKAgentCore:
         if self.ipc_server is not None:
             self.ipc_server.stop()
         if self.config.manage_system_dns:
+            remove_dns_firewall_guard()
+            clear_hosts_managed_block()
+            restore_browser_doh_policies()
             targets = (
                 [self.config.network_interface]
                 if self.config.network_interface
@@ -1508,6 +1548,7 @@ class OGKAgentCore:
             for iface in targets:
                 restore_interface_dns_dhcp(iface)
                 restore_interface_dns_dhcp_ipv6(iface)
+            self._flush_dns_fn()
 
         for ev in self.appctl.flush_active_durations(clear_active=True):
             try:
@@ -1680,6 +1721,12 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Chu ky dong bo heartbeat/su kien o che do --dev (giay, toi thieu 5s)",
     )
+    parser.add_argument(
+        "--lock-mode",
+        choices=("overlay", "os"),
+        default="overlay",
+        help="Che do khoa may: overlay (man hinh khoa OGK co nut xin them gio) hoac os (Win+L)",
+    )
     parser.add_argument("--no-dns-proxy", action="store_true")
     parser.add_argument("--no-tray-check", action="store_true")
     parser.add_argument("--ping", action="store_true", help="L0: kiem tra /ping toi Server")
@@ -1757,7 +1804,9 @@ def main(argv: list[str] | None = None) -> int:
                 dns_listen_port=parsed.dns_port,
                 dns_enable_tcp=bool(parsed.manage_system_dns),
                 manage_system_dns=bool(parsed.manage_system_dns),
+                dns_watchdog_interval_sec=5.0 if parsed.manage_system_dns else 15.0,
                 heartbeat_interval_sec=max(5.0, float(parsed.heartbeat_interval)),
+                lock_mode=parsed.lock_mode,
                 enforce_tray_presence=not parsed.no_tray_check,
             ),
             sync_client=sync_client,

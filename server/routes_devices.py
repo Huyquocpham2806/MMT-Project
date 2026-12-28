@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import secrets
+import socket
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -76,9 +77,30 @@ def _issue_device_tokens(device: Device, settings: Settings) -> tuple[str, str]:
     return access, refresh
 
 
+def _detect_lan_url(request: Request) -> str:
+    """Detect a LAN-reachable server URL for copy-paste Agent pairing commands."""
+    scheme = request.url.scheme or "http"
+    host = request.url.hostname or "127.0.0.1"
+    port = request.url.port
+    if host in ("127.0.0.1", "localhost", "0.0.0.0", "testserver"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("8.8.8.8", 80))
+                detected = probe.getsockname()[0]
+                if detected and not detected.startswith("127."):
+                    host = detected
+        except OSError:
+            pass
+    default_port = 443 if scheme == "https" else 80
+    if port and port != default_port:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
 @router.post("/enroll/code", status_code=status.HTTP_201_CREATED)
 def generate_enroll_code(
     body: EnrollCodeRequest,
+    request: Request,
     user: Parent = Depends(require_parent_write),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -102,6 +124,7 @@ def generate_enroll_code(
         "code": code,
         "child_id": child.id,
         "expires_at": expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "server_lan_url": _detect_lan_url(request),
     }
 
 
