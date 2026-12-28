@@ -387,6 +387,7 @@ class DNSFilterEngine:
     on_block: Callable[[dict[str, str]], None] | None = None
     query_dedup_sec: float = 0.0
     max_qps: int = 300
+    max_upstream_ttl_sec: int = 15
     monotonic_fn: Callable[[], float] = time.monotonic
     wall_clock_fn: Callable[[], datetime] = field(default_factory=lambda: lambda: datetime.now(UTC))
 
@@ -761,6 +762,16 @@ class DNSFilterEngine:
                                 cname_decision.rule,
                             )
                             return blocked_reply.pack()
+            # Gioi han TTL ban ghi chuyen tiep toi da 15s de khi phu huynh chan lai trang web
+            # (vd sau khi tung mo chan tiktok.com), trinh duyet khong giu cache IP cu 5-30 phut.
+            if self.max_upstream_ttl_sec > 0:
+                ttl_capped = False
+                for rr in parsed_up.rr:
+                    if rr.ttl > self.max_upstream_ttl_sec:
+                        rr.ttl = self.max_upstream_ttl_sec
+                        ttl_capped = True
+                if ttl_capped:
+                    raw_upstream = parsed_up.pack()
             self._emit_event("domain_query", qname, policy)
             return raw_upstream
         except Exception as exc:  # noqa: BLE001

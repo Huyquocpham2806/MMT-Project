@@ -198,10 +198,14 @@ async function quickUnblockItem({ kind, target }) {
   if (kind === 'domain') {
     const norm = String(target).trim().toLowerCase();
     next.domain_rules = next.domain_rules || { blocked: [], allowed: [], blocked_categories: [] };
-    next.domain_rules.blocked = (next.domain_rules.blocked || []).filter(d => String(d).toLowerCase() !== norm);
-    const allowed = new Set((next.domain_rules.allowed || []).map(d => String(d).toLowerCase()));
-    allowed.add(norm);
-    next.domain_rules.allowed = [...allowed];
+    const before = (next.domain_rules.blocked || []).map(d => String(d).trim().toLowerCase());
+    next.domain_rules.blocked = before.filter(d => d !== norm);
+    const wasExplicitlyBlocked = next.domain_rules.blocked.length < before.length;
+    if (!wasExplicitlyBlocked) {
+      const allowed = new Set((next.domain_rules.allowed || []).map(d => String(d).trim().toLowerCase()));
+      allowed.add(norm);
+      next.domain_rules.allowed = [...allowed];
+    }
   } else {
     const norm = String(target).trim().toLowerCase();
     next.app_rules = next.app_rules || { mode: 'blocklist', items: [] };
@@ -246,6 +250,10 @@ $('policy-form').addEventListener('submit', async e => {
     else if (!String(values.set_by || '').trim()) values.set_by = 'Phụ huynh';
     values.child_id = $('child').value; values.categories = data.getAll('category'); values.safesearch = data.has('safesearch');
     const payload = buildPolicy(values, schedule);
+    if (payload.domain_rules?.blocked?.length && payload.domain_rules?.allowed?.length) {
+      const blockedSet = new Set(payload.domain_rules.blocked.map(d => String(d).toLowerCase()));
+      payload.domain_rules.allowed = payload.domain_rules.allowed.filter(d => !blockedSet.has(String(d).toLowerCase()));
+    }
     const saved = await activeApi(`/children/${encodeURIComponent(values.child_id)}/policy`, 'PUT', payload);
     if (version === generation) {
       if (saved && typeof saved === 'object') applyLoadedPolicyToForm(saved);

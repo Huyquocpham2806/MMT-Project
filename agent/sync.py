@@ -310,8 +310,13 @@ class AgentSyncClient:
             refresh_token=data["refresh_token"],
             secret_device=data["secret_device"],
         )
+        # Xoa sach hang doi su kien & cache Policy tu lan ghep doi cu (neu co)
+        # de tranh loi 403 Forbidden khi gui su kien mang device_id/child_id cu.
+        self.store.purge_all()
         self._save_credentials(creds)
-        log_flow(_logger, 1, "agent", f"Enrolled device {creds.device_id} for child {creds.child_id}")
+        log_flow(
+            _logger, 1, "agent", f"Enrolled device {creds.device_id} for child {creds.child_id}"
+        )
         return creds
 
     def refresh_access_token(self) -> None:
@@ -426,19 +431,44 @@ class AgentSyncClient:
 
     def flush_events(self, batch_size: int = 100) -> dict[str, int]:
         """Upload queued events to Server and remove acknowledged entries."""
+        if self.credentials is None:
+            return {"accepted": 0, "duplicates": 0}
         queued = self.store.peek_events(limit=batch_size)
         if not queued:
             return {"accepted": 0, "duplicates": 0}
-        row_ids = [item[0] for item in queued]
-        events = [item[1] for item in queued]
-        resp = self._request_with_refresh("POST", "/events", json={"events": events})
+
+        stale_ids: list[int] = []
+        valid_ids: list[int] = []
+        valid_events: list[dict[str, Any]] = []
+        for row_id, ev in queued:
+            if (
+                ev.get("device_id") != self.credentials.device_id
+                or ev.get("child_id") != self.credentials.child_id
+            ):
+                stale_ids.append(row_id)
+            else:
+                valid_ids.append(row_id)
+                valid_events.append(ev)
+
+        if stale_ids:
+            self.store.delete_events(stale_ids)
+            log_flow(
+                _logger,
+                4,
+                "agent",
+                f"Discarded {len(stale_ids)} stale events from previous pairing",
+            )
+        if not valid_events:
+            return {"accepted": 0, "duplicates": 0}
+
+        resp = self._request_with_refresh("POST", "/events", json={"events": valid_events})
         result = resp.json()
-        self.store.delete_events(row_ids)
+        self.store.delete_events(valid_ids)
         log_flow(
             _logger,
             4,
             "agent",
-            f"Flushed {len(events)} queued events (accepted={result['accepted']}, dup={result['duplicates']})",
+            f"Flushed {len(valid_events)} queued events (accepted={result['accepted']}, dup={result['duplicates']})",
         )
         return result
 
@@ -467,7 +497,9 @@ class AgentSyncClient:
         self.verify_server_pin()
         ws_base = self.server_url.replace("https://", "wss://").replace("http://", "ws://")
         ws_url = f"{ws_base}/ws/agent"
-        ssl_ctx = build_pinned_ssl_context(self.ca_cert_path) if ws_base.startswith("wss://") else None
+        ssl_ctx = (
+            build_pinned_ssl_context(self.ca_cert_path) if ws_base.startswith("wss://") else None
+        )
 
         for attempt in range(2):
             headers = {"Authorization": f"Bearer {self.credentials.access_token}"}

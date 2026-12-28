@@ -441,10 +441,12 @@ async def respond_to_request(
             allowed_list = [
                 str(d).strip().lower().rstrip(".") for d in (dom_rules.get("allowed") or [])
             ]
-            dom_rules["blocked"] = [
-                d for d in blocked_list if d != subj and not d.endswith(f".{subj}")
-            ]
-            if subj not in allowed_list:
+            new_blocked = [d for d in blocked_list if d != subj and not d.endswith(f".{subj}")]
+            was_explicitly_blocked = len(new_blocked) < len(blocked_list)
+            dom_rules["blocked"] = new_blocked
+            # Chi them vao allowed neu mien bi chan boi nhom danh muc (khong nam trong blocked),
+            # tranh de sot trong allowed gay vo hieu hoa khi phu huynh chan lai lan sau.
+            if not was_explicitly_blocked and subj not in allowed_list:
                 allowed_list.append(subj)
             dom_rules["allowed"] = allowed_list
 

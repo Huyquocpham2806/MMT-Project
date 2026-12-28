@@ -58,6 +58,26 @@ async def update_policy(
         base_policy_id = f"pol_{secrets.token_hex(6)}"
 
     actor = (body.set_by or "").strip() or user.display_name
+    payload_data = body.model_dump(exclude={"set_by"})
+    dom_rules = payload_data.get("domain_rules")
+    if isinstance(dom_rules, dict):
+        blocked_norm = [
+            str(d).strip().lower().rstrip(".")
+            for d in (dom_rules.get("blocked") or [])
+            if str(d).strip()
+        ]
+        blocked_set = set(blocked_norm)
+        # Khi phu huynh chu dong dat mot ten mien vao danh sach chan (vi du chan lai
+        # tiktok.com sau khi da tung mo chan), tu dong go trung khop khoi danh sach allowed
+        # de luat chan moi co hieu luc ngay (van giu nguyen ngoai le subdomain khac ten).
+        allowed_norm = [
+            str(d).strip().lower().rstrip(".")
+            for d in (dom_rules.get("allowed") or [])
+            if str(d).strip() and str(d).strip().lower().rstrip(".") not in blocked_set
+        ]
+        dom_rules["blocked"] = list(dict.fromkeys(blocked_norm))
+        dom_rules["allowed"] = list(dict.fromkeys(allowed_norm))
+
     policy_dict = {
         "policy_id": base_policy_id,
         "policy_version": next_version,
@@ -65,7 +85,7 @@ async def update_policy(
         "age_group": body.age_group,
         "set_by": actor,
         "set_at": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        **body.model_dump(exclude={"set_by"}),
+        **payload_data,
     }
 
     old_summary = f"v{current.version}" if current else "none"

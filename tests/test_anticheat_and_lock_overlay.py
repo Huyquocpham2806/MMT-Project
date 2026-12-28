@@ -401,6 +401,75 @@ def test_parent_approving_unblock_request_automatically_unblocks_domain_and_app(
     assert core.policy_version == 4
     assert core.appctl.evaluate_process("charmap.exe")[0] is False
 
+    # 4. Phu huynh CHAN LAI facebook.com (ke ca khi allowed van con sot facebook.com)
+    # -> Server tu dong go trung khop khoi allowed de chan lai co hieu luc ngay!
+    reblock = parent.put(
+        f"/children/{child_id}/policy",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "age_group": "6-11",
+            "set_by": "Mẹ",
+            "daily_quota_min": {"weekday": 90, "weekend": 120},
+            "schedule": default_schedule_6_11(),
+            "warnings_min": [10, 5, 1],
+            "grace_sec": 60,
+            "app_rules": {"mode": "blocklist", "items": []},
+            "domain_rules": {
+                "blocked": ["facebook.com"],
+                "allowed": ["wikipedia.org", "facebook.com"],
+                "blocked_categories": ["social"],
+            },
+            "safesearch": True,
+            "exempt": ["111.gov.vn", "school.example.edu.vn"],
+            "offline": {"mode": "fail_open_limited", "after_days": 3},
+        },
+    )
+    assert reblock.status_code == 200
+    assert "facebook.com" not in reblock.json()["domain_rules"]["allowed"]
+    core.sync_once()
+    assert core.policy_version == 5
+    assert core.dns_engine.evaluate_domain("facebook.com").action == "block"
+    assert core.dns_engine.evaluate_domain("fbcdn.net").action == "block"
+
+    # 5. Su kien cu tu lan ghep doi truoc trong sync_queue.db khong duoc lam 403 block lo moi!
+    sync.store.enqueue_event(
+        {
+            "idempotency_key": "stale-old-device-ev-1",
+            "ts": "2026-12-28T06:00:00Z",
+            "device_id": "dev_old_removed",
+            "child_id": "ch_old_removed",
+            "type": "domain_query",
+            "subject": "wikipedia.org",
+            "duration_sec": 0,
+            "policy_id": "pol_old",
+        }
+    )
+    sync.queue_event("domain_query", "wikipedia.org", 0, "pol_5")
+    flushed = sync.flush_events()
+    assert flushed["accepted"] == 1
+
+
+def test_upstream_dns_ttl_capped_for_fast_reblock() -> None:
+    """TTL chuyen tiep tu upstream phai bi gioi han <= 15s de chan lai an nhanh tren trinh duyet."""
+
+    def long_ttl_upstream(raw_query: bytes) -> bytes:
+        req = DNSRecord.parse(raw_query)
+        rep = req.reply()
+        rep.header.ra = 1
+        rep.add_answer(RR(req.q.qname, QTYPE.A, rdata=A("198.51.100.9"), ttl=1800))
+        return rep.pack()
+
+    engine = DNSFilterEngine(
+        device_id="dev_01",
+        policy=DNSPolicy.from_policy_dict(
+            {"domain_rules": {"blocked": [], "allowed": [], "blocked_categories": []}}
+        ),
+        upstream_forward_fn=long_ttl_upstream,
+    )
+    reply = DNSRecord.parse(engine.handle_dns_packet(DNSRecord.question("tiktok.com", "A").pack()))
+    assert reply.header.rcode == RCODE.NOERROR
+    assert reply.rr[0].ttl == 15
+
 
 def test_blocked_dns_sets_short_soa_negative_ttl_and_unblocking_allows_companion_cdns() -> None:
     """NXDOMAIN phai kem SOA TTL=5s de tranh cache treo sau mo chan; mo tiktok.com cho phep luon CDN."""
