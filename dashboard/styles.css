@@ -177,6 +177,9 @@ button.danger-soft:not(:disabled):hover { background: #efddcb; }
 .quick-block-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; }
 .quick-block-row input { flex: 1 1 240px; min-height: 42px; }
 .quick-block-row button { min-height: 42px; padding: 8px 18px; }
+.quick-app-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.quick-app-presets .quick-block-sub { margin: 0 4px 0 0; }
+.preset-app-btn { min-height: 32px; padding: 4px 12px; font-size: 13px; border-radius: 999px; }
 .quick-block-sub { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .recent-unblocked-section, .recent-unblocks { padding-block-start: 12px; border-block-start: 1px dashed #d8c8be; margin-block-start: 12px; }
 .active-blocks-list { display: flex; flex-wrap: wrap; gap: 10px; }

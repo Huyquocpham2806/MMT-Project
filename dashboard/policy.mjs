@@ -1,4 +1,4 @@
-import { categories, paint, buildPolicy } from './policy-model.mjs';
+import { categories, paint, buildPolicy, APP_FRIENDLY_ALIASES, normalizeAppTarget } from './policy-model.mjs';
 import { requestJson as api, createChildApi, extractSafeChildToken } from './api.mjs';
 import { decodeChildren, decodeAudit } from './integration.mjs';
 
@@ -163,7 +163,11 @@ function applyLoadedPolicyToForm(pol) {
 
     const appLines = (pol.app_rules?.items || [])
       .filter(item => item && item.name)
-      .map(item => `${item.name} | ${item.sha256 || '0'.repeat(64)} | ${item.reason || 'Ứng dụng bị chặn'}`);
+      .map(item => (
+        item.sha256
+          ? `${item.name} | ${item.sha256} | ${item.reason || 'Ứng dụng bị chặn'}`
+          : `${item.name} | ${item.reason || 'Ứng dụng bị chặn'}`
+      ));
     setVal('apps', appLines.join('\n'));
     setVal('blocked', (pol.domain_rules?.blocked || []).join('\n'));
     setVal('allowed', (pol.domain_rules?.allowed || []).join('\n'));
@@ -288,11 +292,13 @@ async function quickBlockItem({ kind, target }) {
   const childId = $('child').value;
   const raw = String(target || '').trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/\.+$/, '');
   if (!raw || /\s/.test(raw)) {
-    say('Hãy nhập đúng tên miền (vd: tiktok.com) hoặc tên ứng dụng (vd: notepad.exe).');
+    say('Hãy nhập tên miền (vd: tiktok.com) hoặc ứng dụng (vd: word, excel, discord, notepad.exe).');
     return;
   }
-  const effectiveKind = kind || (raw.endsWith('.exe') ? 'app' : 'domain');
+  const looksLikeKnownApp = raw.endsWith('.exe') || Boolean(APP_FRIENDLY_ALIASES[raw]) || !raw.includes('.');
+  const effectiveKind = kind || (looksLikeKnownApp ? 'app' : 'domain');
   const next = cloneBasePolicyForQuickEdit();
+  let normalizedTarget = raw;
 
   if (effectiveKind === 'domain') {
     if (!/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(raw)) {
@@ -310,22 +316,27 @@ async function quickBlockItem({ kind, target }) {
     next.domain_rules.blocked = [...blocked];
     next.domain_rules.allowed = (next.domain_rules.allowed || []).filter(d => String(d).trim().toLowerCase() !== raw);
   } else {
+    normalizedTarget = normalizeAppTarget(raw);
+    if (!normalizedTarget) {
+      say(`Tên ứng dụng "${raw}" chưa hợp lệ (ví dụ: word, excel, discord, notepad.exe).`);
+      return;
+    }
     next.app_rules = next.app_rules || { mode: 'blocklist', items: [] };
     const items = Array.isArray(next.app_rules.items) ? next.app_rules.items : [];
-    if (!items.some(it => String(it?.name || '').trim().toLowerCase() === raw)) {
-      items.push({ name: raw, sha256: '', reason: 'Phụ huynh chặn nhanh' });
+    if (!items.some(it => String(it?.name || '').trim().toLowerCase() === normalizedTarget)) {
+      items.push({ name: normalizedTarget, sha256: '', reason: 'Phụ huynh chặn nhanh' });
     }
     next.app_rules.items = items;
   }
 
   try {
     await activeApi(`/children/${encodeURIComponent(childId)}/policy`, 'PUT', next);
-    forgetUnblocked(effectiveKind, raw);
+    forgetUnblocked(effectiveKind, normalizedTarget);
     await loadCurrentPolicy();
-    say(`Đã chặn ngay "${raw}" và đẩy luật tức thì xuống máy trẻ.`);
+    say(`Đã chặn ngay "${normalizedTarget}" và đẩy luật tức thì xuống máy trẻ.`);
     await loadAudit();
   } catch (error) {
-    say(`Chưa chặn được "${raw}": ${error.message}`);
+    say(`Chưa chặn được "${normalizedTarget}": ${error.message}`);
   }
 }
 
@@ -409,6 +420,21 @@ if ($('quick-block-btn')) {
       $('quick-block-btn').disabled = false;
     }
   });
+}
+
+if (typeof document.querySelectorAll === 'function') {
+  for (const btn of document.querySelectorAll('.preset-app-btn')) {
+    btn.addEventListener('click', async () => {
+      const appName = btn.getAttribute('data-app');
+      if (!appName) return;
+      btn.disabled = true;
+      try {
+        await quickBlockItem({ kind: 'app', target: appName });
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 }
 
 $('audit-refresh').addEventListener('click', loadAudit);

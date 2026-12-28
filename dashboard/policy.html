@@ -2,8 +2,8 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css?v=20261228f">
-  <script type="module" src="policy.mjs?v=20261228f"></script>
+  <title>OGK · Luật và nhật ký</title><link rel="stylesheet" href="styles.css?v=20261228h">
+  <script type="module" src="policy.mjs?v=20261228h"></script>
 </head>
 <body class="policy-page">
 <a class="skip-link" href="#main-content">Đến nội dung chính</a>
@@ -28,8 +28,19 @@
     <div id="active-blocks-box" class="active-blocks-box parent-only" hidden>
       <h3>Chặn / Mở chặn nhanh 1 chạm</h3>
       <div class="quick-block-row">
-        <input id="quick-block-input" type="text" maxlength="120" placeholder="Nhập tên miền (vd: tiktok.com) hoặc app (vd: notepad.exe)">
+        <input id="quick-block-input" type="text" maxlength="120" placeholder="Nhập trang web (tiktok.com) hoặc ứng dụng (word, excel, discord, zalo...)">
         <button id="quick-block-btn" type="button">Chặn ngay</button>
+      </div>
+      <div id="quick-app-presets" class="quick-app-presets">
+        <span class="quick-block-sub">Chặn nhanh ứng dụng phổ biến:</span>
+        <button type="button" class="secondary preset-app-btn" data-app="winword.exe">Word</button>
+        <button type="button" class="secondary preset-app-btn" data-app="excel.exe">Excel</button>
+        <button type="button" class="secondary preset-app-btn" data-app="powerpnt.exe">PowerPoint</button>
+        <button type="button" class="secondary preset-app-btn" data-app="discord.exe">Discord</button>
+        <button type="button" class="secondary preset-app-btn" data-app="zalo.exe">Zalo</button>
+        <button type="button" class="secondary preset-app-btn" data-app="robloxplayerbeta.exe">Roblox</button>
+        <button type="button" class="secondary preset-app-btn" data-app="steam.exe">Steam</button>
+        <button type="button" class="secondary preset-app-btn" data-app="notepad.exe">Notepad</button>
       </div>
       <div id="active-blocks-group">
         <p class="quick-block-sub">Đang bị chặn (bấm để mở ngay cho trẻ):</p>
@@ -56,8 +67,8 @@
         </div>
       </fieldset>
       <section class="policy-section"><h2>Ứng dụng và trang web</h2><p>Ghi rõ lý do để con hiểu mỗi giới hạn của gia đình.</p>
-      <label>Ứng dụng chặn · mỗi dòng: tên.exe | SHA-256 | lý do
-        <textarea name="apps" rows="4" placeholder="game.exe | mã băm 64 ký tự | Trò chơi ngoài giờ"></textarea>
+      <label>Ứng dụng chặn · mỗi dòng chỉ cần tên app (vd: word, excel, discord, notepad.exe) — SHA-256 không bắt buộc
+        <textarea name="apps" rows="4" placeholder="word&#10;excel&#10;discord | Không dùng trong giờ học"></textarea>
       </label>
       <div class="domain-grid">
       <label>Miền chặn · mỗi dòng một miền<textarea name="blocked" rows="3"></textarea></label>

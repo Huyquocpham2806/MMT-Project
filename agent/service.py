@@ -986,6 +986,8 @@ class OGKAgentCore:
             self.appctl.update_policy(app_pol)
             self.dns_engine.update_policy(dns_pol)
             self._current_policy = dict(policy)
+            # Ep quet lai ung dung ngay o nhip tiep theo (< 1s) de chan app dang mo tuc thi.
+            self._last_app_scan_mono = 0.0
 
         newly_blocked = dns_pol.blocked - prev_dns_blocked
         newly_unblocked = prev_dns_blocked - dns_pol.blocked

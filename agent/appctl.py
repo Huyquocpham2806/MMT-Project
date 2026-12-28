@@ -183,6 +183,47 @@ def _format_utc_iso(dt_utc: datetime) -> str:
     return dt_utc.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Anh xa biet danh ung dung pho bien tren Windows de khi phu huynh nhap "word.exe"
+# hay "discord.exe" / "roblox.exe", Agent tu dong khop dung cac tien trinh thuc te.
+APP_COMPANION_ALIASES: dict[str, tuple[str, ...]] = {
+    "word.exe": ("winword.exe",),
+    "winword.exe": ("winword.exe",),
+    "excel.exe": ("excel.exe",),
+    "powerpoint.exe": ("powerpnt.exe",),
+    "powerpnt.exe": ("powerpnt.exe",),
+    "discord.exe": ("discord.exe", "discordptb.exe", "discordcanary.exe"),
+    "roblox.exe": (
+        "roblox.exe",
+        "robloxplayerbeta.exe",
+        "robloxplayerlauncher.exe",
+        "robloxstudiobeta.exe",
+    ),
+    "robloxplayerbeta.exe": (
+        "robloxplayerbeta.exe",
+        "robloxplayerlauncher.exe",
+        "robloxstudiobeta.exe",
+    ),
+    "edge.exe": ("msedge.exe",),
+    "vscode.exe": ("code.exe",),
+    "paint.exe": ("mspaint.exe",),
+    "calc.exe": ("calc.exe", "calculatorapp.exe"),
+    "calculator.exe": ("calc.exe", "calculatorapp.exe"),
+    "calculatorapp.exe": ("calculatorapp.exe", "calc.exe"),
+    "minecraft.exe": ("minecraft.exe", "minecraftlauncher.exe", "minecraft.windows.exe"),
+    "teams.exe": ("teams.exe", "ms-teams.exe"),
+    "valorant.exe": ("valorant.exe", "valorant-win64-shipping.exe"),
+}
+
+
+def expand_app_rule_names(name: str) -> frozenset[str]:
+    """Mo rong ten quy tac ung dung sang cac tien trinh dong hanh tren Windows."""
+    norm = sanitize_app_name(name)
+    if not norm:
+        return frozenset()
+    aliases = APP_COMPANION_ALIASES.get(norm, ())
+    return frozenset({norm, *aliases})
+
+
 def sanitize_app_name(raw_name: str) -> str:
     """Chuan hoa ten ung dung ve dung ten tep thuc thi (NT2 - toi thieu du lieu).
 
@@ -491,7 +532,7 @@ class AppController:
         self._wall_clock_fn = (
             wall_clock_fn if wall_clock_fn is not None else lambda: datetime.now(UTC)
         )
-        self._terminate_timeout_sec = max(0.1, terminate_timeout_sec)
+        self._terminate_timeout_sec = max(0.1, min(terminate_timeout_sec, 0.5))
         self._own_pids: frozenset[int] = frozenset(
             own_pids if own_pids is not None else {0, 4, os.getpid(), os.getppid()}
         )
@@ -636,16 +677,16 @@ class AppController:
                     if pe_hash and pe_hash == rule.sha256:
                         return True, rule.reason, "pe_sha256"
 
-            # 2. Kiem tra theo ten tien trinh chuan hoa va PE OriginalFilename.
+            # 2. Kiem tra theo ten tien trinh chuan hoa (gom biet danh app Windows) va PE OriginalFilename.
             for rule in policy.items:
-                if rule.name and app_name == rule.name:
+                if rule.name and app_name in expand_app_rule_names(rule.name):
                     return True, rule.reason, "name"
 
             if exe_path and any(rule.name for rule in policy.items):
                 orig_name = self.hash_cache.get_original_filename(exe_path)
                 if orig_name:
                     for rule in policy.items:
-                        if rule.name and orig_name == rule.name:
+                        if rule.name and orig_name in expand_app_rule_names(rule.name):
                             return True, rule.reason, "pe_metadata"
 
             return False, "", ""

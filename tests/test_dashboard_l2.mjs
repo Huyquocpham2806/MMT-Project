@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { buildPolicy, domains, paint, categories } from '../dashboard/policy-model.mjs';
+import { buildPolicy, domains, paint, categories, APP_FRIENDLY_ALIASES, normalizeAppTarget } from '../dashboard/policy-model.mjs';
 import { createApi, createChildApi, extractSafeChildToken } from '../dashboard/api.mjs';
 import { decodeChildren, decodeAudit } from '../dashboard/integration.mjs';
 
@@ -72,7 +72,7 @@ async function startPage(search = '', cookie = 'csrf_token=test-local', {
   const elements = new Map(); const calls = []; const replacedUrls = [];
   const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
   const context = {
-    categories, paint, buildPolicy, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
+    categories, paint, buildPolicy, APP_FRIENDLY_ALIASES, normalizeAppTarget, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
     URLSearchParams, location: { search, hash, pathname: '/policy.html' },
     history: { replaceState(_state, _title, url) { replacedUrls.push(url); } },
     document: {
@@ -179,7 +179,7 @@ test('parent policy page auto-fills set_by from logged-in parent display_name in
 
   const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
   const context = {
-    categories, paint, buildPolicy, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
+    categories, paint, buildPolicy, APP_FRIENDLY_ALIASES, normalizeAppTarget, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
     URLSearchParams, location: { search: '', hash: '', pathname: '/policy.html' },
     history: { replaceState() {} },
     document: {
@@ -238,7 +238,7 @@ test('parent policy page supports 1-click unblock followed by immediate 1-click 
 
   const source = readFileSync(new URL('../dashboard/policy.mjs', import.meta.url), 'utf8').replace(/^import[^\n]+\n/gm, '');
   const context = {
-    categories, paint, buildPolicy, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
+    categories, paint, buildPolicy, APP_FRIENDLY_ALIASES, normalizeAppTarget, createChildApi, extractSafeChildToken, decodeChildren, decodeAudit,
     URLSearchParams, location: { search: '', hash: '', pathname: '/policy.html' },
     history: { replaceState() {} },
     document: {
@@ -290,4 +290,20 @@ test('parent policy page supports 1-click unblock followed by immediate 1-click 
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual(serverPolicy.domain_rules.blocked, ['tiktok.com']);
   assert.equal(serverPolicy.domain_rules.allowed.includes('tiktok.com'), false);
+});
+
+test('buildPolicy accepts friendly app names (word, excel, discord) without requiring 64-char SHA-256', () => {
+  const policy = buildPolicy(
+    { ...values(), apps: 'word\nexcel\ndiscord | Không dùng giờ học\nroblox' },
+    schedule(),
+  );
+  assert.deepEqual(
+    policy.app_rules.items.map(i => [i.name, i.sha256, i.reason]),
+    [
+      ['winword.exe', '', 'Ứng dụng bị chặn theo luật gia đình'],
+      ['excel.exe', '', 'Ứng dụng bị chặn theo luật gia đình'],
+      ['discord.exe', '', 'Không dùng giờ học'],
+      ['robloxplayerbeta.exe', '', 'Ứng dụng bị chặn theo luật gia đình'],
+    ],
+  );
 });

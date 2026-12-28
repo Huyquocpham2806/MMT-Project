@@ -504,3 +504,38 @@ def test_foreground_only_tracking_ignores_background_daemons_while_still_blockin
         ("app_stop", "winword.exe", 20),
     ]
     _assert_valid_events(r3.events)
+
+
+def test_app_companion_aliases_block_word_excel_discord_and_roblox() -> None:
+    """Chan theo ten than thien (word.exe/discord.exe/roblox.exe) phai tat dung tien trinh Windows."""
+    p_word = FakeProcess(pid=9001, name="WINWORD.EXE")
+    p_excel = FakeProcess(pid=9002, name="EXCEL.EXE")
+    p_discord = FakeProcess(pid=9003, name="DiscordPTB.exe")
+    p_roblox = FakeProcess(pid=9004, name="RobloxPlayerBeta.exe")
+    p_safe = FakeProcess(pid=9005, name="chrome.exe")
+
+    ctl = AppController(
+        device_id="dev_01",
+        policy=_make_policy(
+            app_rules={
+                "mode": "blocklist",
+                "items": [
+                    {"name": "word.exe", "sha256": "", "reason": "Chặn thử Word"},
+                    {"name": "excel.exe", "sha256": "", "reason": "Chặn thử Excel"},
+                    {"name": "discord.exe", "sha256": "", "reason": "Chặn Discord"},
+                    {"name": "roblox.exe", "sha256": "", "reason": "Chặn Roblox"},
+                ],
+            }
+        ),
+        process_iter_fn=lambda _attrs: [p_word, p_excel, p_discord, p_roblox, p_safe],
+        own_pids={0, 4},
+    )
+    res = ctl.scan_once()
+    assert p_word.terminated is True
+    assert p_excel.terminated is True
+    assert p_discord.terminated is True
+    assert p_roblox.terminated is True
+    assert p_safe.terminated is False
+    blocked_names = {b["subject"] for b in res.blocked}
+    assert blocked_names == {"winword.exe", "excel.exe", "discordptb.exe", "robloxplayerbeta.exe"}
+    _assert_valid_events(res.events)
